@@ -1,0 +1,4 @@
+# ABOUTME: pnpm settings for the standalone zapier-durable repo, where this folder is the repo root.
+# ABOUTME: It makes the same esbuild decision as the monorepo's root pnpm-workspace.yaml, so a standalone install does not fail.
+allowBuilds:
+  esbuild: false
