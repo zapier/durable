@@ -1,5 +1,17 @@
 # @zapier/zapier-durable
 
+## 0.17.0
+
+### Minor Changes
+
+- 969c2f7: Added a `notificationUrl` option to `RestClient` for bring your own compute (push mode). Zapier's runner keeps the journal and POSTs `{ "execution_id": "..." }` to that URL when an execution is ready to continue, and your own servers run the code.
+
+### Patch Changes
+
+- 969c2f7: `@zapier/zapier-durable` is now released under the MIT license. Earlier versions shipped under the Zapier Terms of Service. The MIT license covers the code only: using the Zapier service through this package is still governed by the Zapier Terms of Service, as the README's new License section says.
+
+  Added a "Running outside Zapier" section to the README. It shows how to run your code on your own servers while Zapier's runner keeps the journal (push mode), and how to run fully on your own: keep the journal with `FilesystemClient`, `MemoryClient`, or your own `DurableClient` for Postgres, MySQL, or SQLite, and resume suspended executions from your host.
+
 ## 0.16.0
 
 ### Minor Changes

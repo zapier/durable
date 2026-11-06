@@ -1,6 +1,6 @@
 {
   "name": "@zapier/zapier-durable",
-  "version": "0.16.0",
+  "version": "0.17.0",
   "description": "Durable execution for Zapier SDK.",
   "main": "dist/index.cjs",
   "module": "dist/index.js",
