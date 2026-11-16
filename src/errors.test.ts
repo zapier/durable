@@ -1,7 +1,9 @@
 import { describe, it, expect, vi } from "vitest";
 import {
+  CallbackCancelledError,
   CallbackConflictError,
   CallbackExpiredError,
+  CallbackGoneError,
   DuplicateNameError,
   DurableValidationError,
   LeaseConflictError,
@@ -53,6 +55,7 @@ describe("isSdkError", () => {
       isSdkError(new ResultCorruptError("bad", { kind: "checksum_mismatch" })),
     ).toBe(true);
     expect(isSdkError(new CallbackExpiredError("cb-token"))).toBe(true);
+    expect(isSdkError(new CallbackCancelledError("cb-token"))).toBe(true);
     expect(isSdkError(new CallbackConflictError("cb-token"))).toBe(true);
   });
 
@@ -98,14 +101,36 @@ describe("callback delivery errors", () => {
   it("CallbackExpiredError carries the token and a stable name", () => {
     const err = new CallbackExpiredError("cb-token");
     expect(err).toBeInstanceOf(Error);
+    expect(err).toBeInstanceOf(CallbackGoneError);
     expect(err.name).toBe("CallbackExpiredError");
     expect(err.token).toBe("cb-token");
     expect(err.message).toContain("cb-token");
   });
 
+  it("CallbackCancelledError carries the token and a stable name", () => {
+    const err = new CallbackCancelledError("cb-token");
+    expect(err).toBeInstanceOf(Error);
+    expect(err).toBeInstanceOf(CallbackGoneError);
+    expect(err.name).toBe("CallbackCancelledError");
+    expect(err.token).toBe("cb-token");
+    expect(err.message).toContain("cb-token");
+  });
+
+  it("CallbackGoneError catches both expired and cancelled", () => {
+    const expired = new CallbackExpiredError("t1");
+    const cancelled = new CallbackCancelledError("t2");
+    expect(expired).toBeInstanceOf(CallbackGoneError);
+    expect(cancelled).toBeInstanceOf(CallbackGoneError);
+    // CallbackConflictError (409) is not a 410 Gone
+    expect(new CallbackConflictError("t3")).not.toBeInstanceOf(
+      CallbackGoneError,
+    );
+  });
+
   it("CallbackConflictError carries the token and a stable name", () => {
     const err = new CallbackConflictError("cb-token");
     expect(err).toBeInstanceOf(Error);
+    expect(err).not.toBeInstanceOf(CallbackGoneError);
     expect(err.name).toBe("CallbackConflictError");
     expect(err.token).toBe("cb-token");
     expect(err.message).toContain("cb-token");

@@ -26,6 +26,7 @@ import {
 } from "../externalization/constants";
 import { SDK_WIRE_VERSION_MAX, WIRE_VERSION_HEADER } from "../wire-version";
 import {
+  CallbackCancelledError,
   CallbackConflictError,
   CallbackExpiredError,
   ExecutionTerminalError,
@@ -637,14 +638,17 @@ export class RestClient implements DurableClient {
       const errObj = error as { error?: string };
       const status = response?.status;
 
-      // 410/409 are terminal delivery outcomes the server distinguishes by
-      // status code: 410 = the callback expired and can no longer be
-      // delivered; 409 = it already completed with a structurally different
-      // payload (an idempotent identical re-delivery returns 200). Surface them
-      // as typed errors so a delivering caller can tell these apart from a
-      // transient failure. Keyed on status, not the response body, so an
-      // unexpected body can't degrade a terminal outcome to a generic failure.
+      // 410/409 are terminal delivery outcomes: 410 = the callback can no
+      // longer be delivered (expired or run cancelled); 409 = it already
+      // completed with a structurally different payload (an idempotent
+      // identical re-delivery returns 200). Surface them as typed errors so a
+      // delivering caller can tell these apart from a transient failure. The
+      // 410 body distinguishes `cancelled` from `expired`; an unrecognized
+      // body defaults to expired so the mapping stays terminal.
       if (status === 410) {
+        if (errObj.error === "cancelled") {
+          throw new CallbackCancelledError(token);
+        }
         throw new CallbackExpiredError(token);
       }
       if (status === 409) {

@@ -330,19 +330,53 @@ export class IdempotencyConflictError extends Error {
 }
 
 /**
- * Callback delivery was refused because the callback has expired and can no
- * longer be delivered (server responded 410 Gone): a gated callback past its
- * server deadline, or a legacy callback that crossed its advisory expiry while
- * the deciding update ran. Terminal — the payload was not recorded and the
- * deliverer remains the source of truth; the SDK does not retry.
+ * Base class for terminal callback delivery failures where the server
+ * responded 410 Gone. Callers that want to handle any "callback is gone"
+ * outcome can catch this; callers that need the specific reason catch
+ * {@link CallbackExpiredError} or {@link CallbackCancelledError}.
  */
-export class CallbackExpiredError extends Error {
+export class CallbackGoneError extends Error {
   readonly token: string;
 
-  constructor(token: string) {
-    super(`Callback "${token}" has expired and can no longer be delivered.`);
-    this.name = "CallbackExpiredError";
+  constructor(token: string, message: string) {
+    super(message);
+    this.name = "CallbackGoneError";
     this.token = token;
+  }
+}
+
+/**
+ * Callback delivery was refused because the callback has expired and can no
+ * longer be delivered (server responded 410 Gone with `error: "expired"`): a
+ * gated callback past its server deadline, or a legacy callback that crossed
+ * its advisory expiry while the deciding update ran. Terminal — the payload
+ * was not recorded and the deliverer remains the source of truth; the SDK
+ * does not retry.
+ */
+export class CallbackExpiredError extends CallbackGoneError {
+  constructor(token: string) {
+    super(
+      token,
+      `Callback "${token}" has expired and can no longer be delivered.`,
+    );
+    this.name = "CallbackExpiredError";
+  }
+}
+
+/**
+ * Callback delivery was refused because the run waiting on this callback was
+ * cancelled (server responded 410 Gone with `error: "cancelled"`). The payload
+ * was not recorded and the run stays cancelled. Terminal — retrying will not
+ * help; the SDK does not retry.
+ */
+export class CallbackCancelledError extends CallbackGoneError {
+  constructor(token: string) {
+    super(
+      token,
+      `Callback "${token}" can no longer be delivered: the run was cancelled ` +
+        `and the payload was not recorded.`,
+    );
+    this.name = "CallbackCancelledError";
   }
 }
 
@@ -406,7 +440,7 @@ export function isSdkError(error: unknown): boolean {
     error instanceof TickReleasedError ||
     error instanceof WireVersionMismatchError ||
     error instanceof DurableValidationError ||
-    error instanceof CallbackExpiredError ||
+    error instanceof CallbackGoneError ||
     error instanceof CallbackConflictError ||
     error instanceof ExecutionTerminalError ||
     error instanceof IdempotencyConflictError

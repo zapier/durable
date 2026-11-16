@@ -60,7 +60,9 @@ export {
   ResultCorruptError,
   ReservedOperationNameError,
   WireVersionMismatchError,
+  CallbackGoneError,
   CallbackExpiredError,
+  CallbackCancelledError,
   CallbackConflictError,
   isSdkError,
 } from "../errors";

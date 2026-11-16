@@ -12,8 +12,10 @@ import {
   type RestClientOptions,
 } from "./rest";
 import {
+  CallbackCancelledError,
   CallbackConflictError,
   CallbackExpiredError,
+  CallbackGoneError,
   ExecutionTerminalError,
   IdempotencyConflictError,
   LeaseConflictError,
@@ -532,10 +534,9 @@ describe("RestClient callback delivery 410/409 discrimination", () => {
     vi.unstubAllGlobals();
   });
 
-  // Keyed on HTTP status, not the response body: the mapping must survive an
-  // unexpected body, and 410 is terminal (never retried) even when it lands
-  // after a retriable failure.
-  it("maps a 410 Gone to a terminal CallbackExpiredError carrying the token", async () => {
+  // 410 with `error: "expired"` or an unrecognized body maps to
+  // CallbackExpiredError; `error: "cancelled"` maps to CallbackCancelledError.
+  it("maps a 410 Gone with expired body to CallbackExpiredError", async () => {
     const canonical = stubbedClient([jsonResponse(410, { error: "expired" })]);
     await expect(
       canonical.client.callback("cb-token", { ok: true }),
@@ -548,6 +549,13 @@ describe("RestClient callback delivery 410/409 discrimination", () => {
     await expect(
       unrecognizedBody.client.callback("cb-token-xyz", {}),
     ).rejects.toMatchObject({ token: "cb-token-xyz" });
+    // Unrecognized body defaults to expired, not cancelled.
+    await expect(
+      stubbedClient([jsonResponse(410, { error: "Gone" })]).client.callback(
+        "cb-token",
+        {},
+      ),
+    ).rejects.toBeInstanceOf(CallbackExpiredError);
 
     const afterRetriableFailure = stubbedClient([
       jsonResponse(500, { error: "boom" }),
@@ -557,6 +565,18 @@ describe("RestClient callback delivery 410/409 discrimination", () => {
       afterRetriableFailure.client.callback("cb-token", {}),
     ).rejects.toBeInstanceOf(CallbackExpiredError);
     expect(afterRetriableFailure.fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("maps a 410 Gone with cancelled body to CallbackCancelledError", async () => {
+    const { client, fetchMock } = stubbedClient([
+      jsonResponse(410, { error: "cancelled" }),
+    ]);
+    const err = await client
+      .callback("cb-token", { approved: true })
+      .catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(CallbackCancelledError);
+    expect(err).toMatchObject({ token: "cb-token" });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
   // The server's 409 body is `already_completed`, not `conflict`, so the typed
@@ -612,11 +632,15 @@ describe("RestClient callback delivery 410/409 discrimination", () => {
 });
 
 describe("callback delivery error exports", () => {
-  it("CallbackExpiredError and CallbackConflictError are reachable from both public barrels", async () => {
+  it("callback delivery errors are reachable from both public barrels", async () => {
     const root = await import("../index");
     const runner = await import("../runner/index");
+    expect(root.CallbackGoneError).toBe(CallbackGoneError);
+    expect(runner.CallbackGoneError).toBe(CallbackGoneError);
     expect(root.CallbackExpiredError).toBe(CallbackExpiredError);
     expect(runner.CallbackExpiredError).toBe(CallbackExpiredError);
+    expect(root.CallbackCancelledError).toBe(CallbackCancelledError);
+    expect(runner.CallbackCancelledError).toBe(CallbackCancelledError);
     expect(root.CallbackConflictError).toBe(CallbackConflictError);
     expect(runner.CallbackConflictError).toBe(CallbackConflictError);
   });
