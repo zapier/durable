@@ -1,5 +1,11 @@
 # @zapier/zapier-durable
 
+## 0.18.0
+
+### Minor Changes
+
+- 6724604: Added `CallbackGoneError` base class and `CallbackCancelledError` subclass. `CallbackExpiredError` now extends `CallbackGoneError` too, so callers can catch either 410 outcome with `instanceof CallbackGoneError` or handle them individually. `CallbackCancelledError` is thrown when a callback is delivered to a run that was cancelled; these deliveries previously threw `CallbackExpiredError`.
+
 ## 0.17.0
 
 ### Minor Changes
