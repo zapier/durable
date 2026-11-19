@@ -86,9 +86,9 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/zapier/zapier-durable.git"
+    "url": "git+https://github.com/zapier/durable.git"
   },
-  "homepage": "https://github.com/zapier/zapier-durable#readme",
+  "homepage": "https://github.com/zapier/durable#readme",
   "publishConfig": {
     "access": "public"
   },
