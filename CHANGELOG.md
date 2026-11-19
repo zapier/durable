@@ -1,5 +1,11 @@
 # @zapier/zapier-durable
 
+## 0.18.1
+
+### Patch Changes
+
+- 82c5767: The package's `repository` and `homepage` links now point to the public source at [github.com/zapier/durable](https://github.com/zapier/durable).
+
 ## 0.18.0
 
 ### Minor Changes
