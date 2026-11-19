@@ -1,5 +1,11 @@
 # @zapier/zapier-durable
 
+## 0.18.2
+
+### Patch Changes
+
+- 88e9cea: `FilesystemClient` now rejects an execution ID or a callback token that is not one plain file name, such as `../x`, `a/b`, `.`, `..` or an empty string. These values can no longer read, write or delete files outside the client's `baseDir`.
+
 ## 0.18.1
 
 ### Patch Changes
