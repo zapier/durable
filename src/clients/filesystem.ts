@@ -19,7 +19,11 @@ import { v7 as generateUuidV7 } from "uuid";
 import { type Clock, defaultClock } from "../context";
 import { deriveOperationId } from "../attribution";
 import { SDK_WIRE_VERSION_MAX } from "../wire-version";
-import { CallbackConflictError, CallbackExpiredError } from "../errors";
+import {
+  CallbackConflictError,
+  CallbackExpiredError,
+  DurableValidationError,
+} from "../errors";
 import {
   applyCheckpointUpdate,
   classifyDelivery,
@@ -62,6 +66,32 @@ export interface FilesystemClientOptions {
 interface StoredExecution extends Execution {
   inbox?: string;
   idempotency_key?: string;
+}
+
+/**
+ * Execution IDs and callback tokens can come from outside the process, for
+ * example from a webhook body. Each one becomes a file or folder name, so it
+ * must be one plain name. A path separator, ".", or ".." would let the path
+ * leave the storage folder.
+ */
+function assertPlainFileName({
+  value,
+  label,
+}: {
+  value: string;
+  label: string;
+}): void {
+  const plain =
+    value !== "" &&
+    value !== "." &&
+    value !== ".." &&
+    path.basename(value) === value;
+  if (!plain) {
+    throw new DurableValidationError(
+      value,
+      `FilesystemClient refuses the ${label} ${JSON.stringify(value)}. It must be one plain file name, with no path separator, and not "." or "..".`,
+    );
+  }
 }
 
 export class FilesystemClient implements DurableClient {
@@ -110,6 +140,7 @@ export class FilesystemClient implements DurableClient {
   }
 
   private executionDir(executionId: string): string {
+    assertPlainFileName({ value: executionId, label: "execution ID" });
     return path.join(this.baseDir, "executions", executionId);
   }
 
@@ -122,6 +153,7 @@ export class FilesystemClient implements DurableClient {
   }
 
   private callbackFile(token: string): string {
+    assertPlainFileName({ value: token, label: "callback token" });
     return path.join(this.baseDir, "callbacks", `${token}.json`);
   }
 

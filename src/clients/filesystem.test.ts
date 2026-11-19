@@ -11,7 +11,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { DurableContext } from "../context";
 import { runTick, type DurableDefinition } from "../runner";
 import { MockClock } from "../test-helpers/mock-clock";
-import { CallbackExpiredError } from "../errors";
+import { CallbackExpiredError, DurableValidationError } from "../errors";
 import { FilesystemClient } from "./filesystem";
 
 function defineDurable<TInput, TOutput>(
@@ -217,5 +217,52 @@ describe("FilesystemClient callback time gating", () => {
     await expect(
       client.callback(cbOp!.callback_token!, { approved: true }),
     ).rejects.toBeInstanceOf(CallbackExpiredError);
+  });
+});
+
+describe("FilesystemClient storage paths", () => {
+  let root: string;
+  let baseDir: string;
+
+  beforeEach(() => {
+    root = fs.mkdtempSync(path.join(os.tmpdir(), "zapier-durable-paths-"));
+    baseDir = path.join(root, "store");
+  });
+
+  afterEach(() => {
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  it("refuses an execution ID that is not a plain file name and changes nothing outside its folder", async () => {
+    const client = new FilesystemClient({ baseDir });
+    fs.mkdirSync(path.join(root, "outside"));
+
+    for (const executionId of ["../../outside", "nested/id", "..", ""]) {
+      await expect(
+        client.checkpoint(executionId, {
+          lease_token: "lease",
+          operation: { name: "step", type: "step", status: "completed" },
+        }),
+      ).rejects.toThrow(DurableValidationError);
+      expect(() => client.deleteExecution(executionId)).toThrow(
+        DurableValidationError,
+      );
+    }
+
+    expect(fs.readdirSync(root).sort()).toEqual(["outside", "store"]);
+    expect(fs.readdirSync(path.join(root, "outside"))).toEqual([]);
+    expect(fs.readdirSync(path.join(baseDir, "executions"))).toEqual([]);
+  });
+
+  it("refuses a callback token that is not a plain file name", async () => {
+    const client = new FilesystemClient({ baseDir });
+    fs.writeFileSync(
+      path.join(root, "planted.json"),
+      JSON.stringify({ executionId: "planted", name: "approval" }),
+    );
+
+    await expect(
+      client.callback("../../planted", { approved: true }),
+    ).rejects.toThrow(DurableValidationError);
   });
 });
