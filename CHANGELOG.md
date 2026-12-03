@@ -1,5 +1,11 @@
 # @zapier/zapier-durable
 
+## 0.18.3
+
+### Patch Changes
+
+- 23f2885: Durable steps no longer fail when a workflow is bundled for isolate runtimes such as Cloudflare Workers, and SDK calls made inside them are tagged with the step. There, the worker needs `nodejs_compat` and a compatibility date of 2025-09-15 or later.
+
 ## 0.18.2
 
 ### Patch Changes
