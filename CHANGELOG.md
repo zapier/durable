@@ -1,5 +1,15 @@
 # @zapier/zapier-durable
 
+## 0.19.0
+
+### Minor Changes
+
+- 78571dd: Reading the saved result of a completed step now retries at the tick level instead of failing the execution.
+  - Added `DeferredReadUnavailableError`, thrown when a replay cannot read a saved result for a reason that may pass: a timeout, a network error, or a 5xx, 408 or 429 response. A tick that hits it stops without failing the execution, so a later tick reads the result again. User code that catches it cannot start another step, wait or callback in that tick, and the durable call rejects with the error instead of resolving with `error` set.
+  - Any other error from reading a saved result, such as a 4xx response from the durable server, now fails the execution even when user code catches it. `ResultNotFoundError` and `ResultCorruptError` do the same. Starting another step, wait or callback in the same tick throws the same error.
+  - A saved result that the first read finds missing, or cannot decompress or parse, is now read again through Zapier's runner instead of failing with `ResultNotFoundError` or `ResultCorruptError`. If that read also fails, the step throws that read's error.
+  - `ResultCorruptError` has a new `kind`, `unreadable_on_server`, for a result that Zapier's runner read and could not verify or decode.
+
 ## 0.18.4
 
 ### Patch Changes
