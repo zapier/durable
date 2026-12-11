@@ -4,6 +4,7 @@ import {
   CallbackConflictError,
   CallbackExpiredError,
   CallbackGoneError,
+  DeferredReadUnavailableError,
   DuplicateNameError,
   DurableValidationError,
   LeaseConflictError,
@@ -32,6 +33,16 @@ describe("isSdkError", () => {
       true,
     );
     expect(isSdkError(new LeaseConflictError("exec-id"))).toBe(true);
+    expect(
+      isSdkError(
+        new DeferredReadUnavailableError({
+          executionId: "exec-id",
+          operationId: "op-id",
+          attempts: 3,
+          lastError: "timeout",
+        }),
+      ),
+    ).toBe(true);
     expect(
       isSdkError(new OperationTypeMismatchError("name", "step", "wait")),
     ).toBe(true);
@@ -97,6 +108,43 @@ describe("StepExhaustedError", () => {
   });
 });
 
+describe("DeferredReadUnavailableError", () => {
+  const args = {
+    executionId: "exec-id",
+    operationId: "op-id",
+    attempts: 3,
+    lastError: '{"error":"bad_gateway"}',
+  };
+
+  it("carries a stable name, the operation and the attempt count", () => {
+    const err = new DeferredReadUnavailableError(args);
+
+    expect(err).toBeInstanceOf(Error);
+    // The hosted runner matches the tick's error on this exact name.
+    expect(err.name).toBe("DeferredReadUnavailableError");
+    expect(err.executionId).toBe("exec-id");
+    expect(err.operationId).toBe("op-id");
+    expect(err.attempts).toBe(3);
+    expect(err.message).toBe(
+      "Could not read the stored result of operation op-id after 3 attempts. " +
+        "This tick ends without releasing the execution, so a later tick can " +
+        'read the result again. Last error: {"error":"bad_gateway"}',
+    );
+  });
+
+  it("says attempt in the singular for one attempt", () => {
+    const err = new DeferredReadUnavailableError({ ...args, attempts: 1 });
+    expect(err.message).toContain("after 1 attempt. ");
+  });
+
+  it("does not match an error that only has the same name", () => {
+    const lookalike = Object.assign(new Error("mine"), {
+      name: "DeferredReadUnavailableError",
+    });
+    expect(lookalike).not.toBeInstanceOf(DeferredReadUnavailableError);
+  });
+});
+
 describe("callback delivery errors", () => {
   it("CallbackExpiredError carries the token and a stable name", () => {
     const err = new CallbackExpiredError("cb-token");
@@ -150,6 +198,17 @@ describe("errors thrown by another copy of the package", () => {
     );
     expect(new other.LeaseConflictError("exec-id")).toBeInstanceOf(
       LeaseConflictError,
+    );
+    expect(
+      new other.DeferredReadUnavailableError({
+        executionId: "exec-id",
+        operationId: "op-id",
+        attempts: 3,
+        lastError: "timeout",
+      }),
+    ).toBeInstanceOf(DeferredReadUnavailableError);
+    expect(new other.ResultNotFoundError("missing")).toBeInstanceOf(
+      ResultNotFoundError,
     );
   });
 });

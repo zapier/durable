@@ -16,10 +16,12 @@ import {
   CallbackConflictError,
   CallbackExpiredError,
   CallbackGoneError,
+  DeferredReadUnavailableError,
   ExecutionTerminalError,
   IdempotencyConflictError,
   LeaseConflictError,
   RequestOutcomeUnknownError,
+  ResultCorruptError,
   ResultNotFoundError,
   WireVersionMismatchError,
 } from "../errors";
@@ -27,10 +29,7 @@ import { SDK_WIRE_VERSION_MAX, WIRE_VERSION_HEADER } from "../wire-version";
 import { MemoryClient } from "./memory";
 import { runTick } from "../runner";
 import type { DurableContext } from "../context";
-import {
-  CAPABILITY_HEADER,
-  CapabilityPresignedV1,
-} from "../externalization/constants";
+import { CAPABILITY_HEADER } from "../externalization/constants";
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -1042,7 +1041,7 @@ describe("RestClient capability header", () => {
     vi.unstubAllGlobals();
   });
 
-  it("checkout sends the wire-version header alongside the presigned capability", async () => {
+  it("checkout sends the wire-version header alongside the capabilities", async () => {
     const { client, fetchMock } = stubbedClient([
       jsonResponse(200, { leased: false }),
     ]);
@@ -1051,13 +1050,13 @@ describe("RestClient capability header", () => {
     const headers = sentHeaders(fetchMock);
     expect(headers.get(WIRE_VERSION_HEADER)).toBe(String(SDK_WIRE_VERSION_MAX));
 
-    const tokens = (headers.get(CAPABILITY_HEADER) ?? "")
-      .split(",")
-      .map((token) => token.trim());
-    expect(tokens).toContain(CapabilityPresignedV1);
+    // The exact wire value: the server splits it on commas.
+    expect(headers.get(CAPABILITY_HEADER)).toBe(
+      "presigned-result-v1, deferred-read-retry-v1",
+    );
   });
 
-  it("disabling the presigned capability omits the capability header but keeps the wire-version header", async () => {
+  it("disabling the presigned capability keeps the read-retry capability and the wire-version header", async () => {
     const { client, fetchMock } = stubbedClient(
       [jsonResponse(200, { leased: false })],
       { disablePresignedCapability: true },
@@ -1066,8 +1065,18 @@ describe("RestClient capability header", () => {
 
     const headers = sentHeaders(fetchMock);
     expect(headers.get(WIRE_VERSION_HEADER)).toBe(String(SDK_WIRE_VERSION_MAX));
-    // With no capabilities left, the header must be absent rather than "".
-    expect(headers.get(CAPABILITY_HEADER)).toBeNull();
+    expect(headers.get(CAPABILITY_HEADER)).toBe("deferred-read-retry-v1");
+  });
+
+  it("fetchDeferred sends the capabilities too", async () => {
+    const { client, fetchMock } = stubbedClient([
+      jsonResponse(200, { fields: {} }),
+    ]);
+    await client.fetchDeferred("exec-1", "op-1", "lease-1");
+
+    expect(sentHeaders(fetchMock).get(CAPABILITY_HEADER)).toBe(
+      "presigned-result-v1, deferred-read-retry-v1",
+    );
   });
 });
 
@@ -1113,6 +1122,198 @@ describe("RestClient fetchDeferred", () => {
       client.fetchDeferred("exec-1", "op-1", "lease-1"),
     ).resolves.toEqual({ fields: { big: "value" } });
     expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  // A 5xx, a 408, a 429, a timeout or a network error says nothing about
+  // whether the result still exists, so the error is one the tick can end on
+  // without failing the execution.
+  it.each([502, 503, 408, 429])(
+    "throws DeferredReadUnavailableError when every attempt ends on a %i",
+    async (status) => {
+      const { client, fetchMock } = stubbedClient([
+        jsonResponse(status, { error: "boom" }),
+        jsonResponse(status, { error: "boom" }),
+        jsonResponse(status, { error: "boom" }),
+      ]);
+
+      const error = await client
+        .fetchDeferred("exec-1", "op-1", "lease-1")
+        .catch((e: unknown) => e);
+
+      expect(error).toBeInstanceOf(DeferredReadUnavailableError);
+      expect(error).toMatchObject({
+        name: "DeferredReadUnavailableError",
+        executionId: "exec-1",
+        operationId: "op-1",
+        attempts: 3,
+      });
+      expect((error as Error).message).toContain(
+        'Last error: {"error":"boom"}',
+      );
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+    },
+  );
+
+  it("throws DeferredReadUnavailableError when every attempt fails in transport", async () => {
+    const { client, fetchMock } = stubbedClient([
+      connectionReset(),
+      connectionReset(),
+      connectionReset(),
+    ]);
+
+    await expect(
+      client.fetchDeferred("exec-1", "op-1", "lease-1"),
+    ).rejects.toBeInstanceOf(DeferredReadUnavailableError);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  it("throws DeferredReadUnavailableError when every attempt times out", async () => {
+    vi.useFakeTimers();
+    try {
+      const { client, fetchMock } = stubbedClient([stall(), stall(), stall()]);
+
+      const assertion = expect(
+        client.fetchDeferred("exec-1", "op-1", "lease-1"),
+      ).rejects.toBeInstanceOf(DeferredReadUnavailableError);
+      // 3 attempts x 30s plus the stub's ~1ms backoff.
+      await vi.advanceTimersByTimeAsync(95_000);
+      await assertion;
+
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("throws DeferredReadUnavailableError after one attempt when retries are disabled", async () => {
+    const { client, fetchMock } = stubbedClient(
+      [jsonResponse(502, { error: "boom" })],
+      { httpRetry: false },
+    );
+
+    await expect(
+      client.fetchDeferred("exec-1", "op-1", "lease-1"),
+    ).rejects.toMatchObject({
+      name: "DeferredReadUnavailableError",
+      attempts: 1,
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([400, 401, 409, 422])(
+    "keeps a %i as an ordinary error without retrying",
+    async (status) => {
+      const { client, fetchMock } = stubbedClient([
+        jsonResponse(status, { error: "rejected" }),
+      ]);
+
+      const error = await client
+        .fetchDeferred("exec-1", "op-1", "lease-1")
+        .catch((e: unknown) => e);
+
+      expect(error).toBeInstanceOf(Error);
+      expect(error).not.toBeInstanceOf(DeferredReadUnavailableError);
+      expect((error as Error).message).toBe(
+        'fetchDeferred failed: {"error":"rejected"}',
+      );
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    },
+  );
+});
+
+describe("RestClient fetchDeferred for a result the server could not decode", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  const errorBody = (code: string) => ({
+    errors: [
+      {
+        status: "500",
+        code,
+        title: "Internal Server Error",
+        detail: "The stored result of operation op-1 could not be decoded.",
+      },
+    ],
+  });
+
+  it("maps a 500 with the stored-result-corrupt code to a terminal ResultCorruptError", async () => {
+    const { client, fetchMock } = stubbedClient([
+      jsonResponse(500, errorBody("stored-result-corrupt")),
+    ]);
+
+    const error = await client
+      .fetchDeferred("exec-1", "op-1", "lease-1")
+      .catch((e: unknown) => e);
+
+    expect(error).toBeInstanceOf(ResultCorruptError);
+    expect(error).toMatchObject({
+      kind: "unreadable_on_server",
+      executionId: "exec-1",
+      operationId: "op-1",
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("retries a 500 with another code", async () => {
+    const { client, fetchMock } = stubbedClient([
+      jsonResponse(500, errorBody("internal-server-error")),
+      jsonResponse(500, errorBody("internal-server-error")),
+      jsonResponse(500, errorBody("internal-server-error")),
+    ]);
+
+    await expect(
+      client.fetchDeferred("exec-1", "op-1", "lease-1"),
+    ).rejects.toBeInstanceOf(DeferredReadUnavailableError);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+});
+
+describe("RestClient fetchDeferred for a client without presigned-result-v1", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  // The server answers 502 when the result is over the size it returns
+  // inline. The size is the same on every tick, so a retry cannot pass.
+  it("keeps the size limit 502 as an ordinary error without retrying", async () => {
+    const body = {
+      error: "result_too_large_for_legacy_sdk",
+      message: "Externalized result exceeds the legacy-SDK ceiling.",
+      uncompressed_size: 7_000_000,
+      max_size_for_legacy_sdk: 1_048_576,
+      min_sdk_version: "0.4.0",
+    };
+    const { client, fetchMock } = stubbedClient([jsonResponse(502, body)], {
+      disablePresignedCapability: true,
+    });
+
+    const error = await client
+      .fetchDeferred("exec-1", "op-1", "lease-1")
+      .catch((e: unknown) => e);
+
+    expect(error).toBeInstanceOf(Error);
+    expect(error).not.toBeInstanceOf(DeferredReadUnavailableError);
+    expect((error as Error).message).toContain(
+      "Remove the disablePresignedCapability option",
+    );
+    expect((error as Error).message).toContain(
+      `Server response: ${JSON.stringify(body)}`,
+    );
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("DeferredReadUnavailableError export", () => {
+  it("is reachable from both public barrels", async () => {
+    const root = await import("../index");
+    const runner = await import("../runner/index");
+    expect(root.DeferredReadUnavailableError).toBe(
+      DeferredReadUnavailableError,
+    );
+    expect(runner.DeferredReadUnavailableError).toBe(
+      DeferredReadUnavailableError,
+    );
   });
 });
 

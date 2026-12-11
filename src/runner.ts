@@ -3,7 +3,11 @@
  */
 
 import type { DurableClient, Operation } from "./types";
-import { LeaseConflictError, RequestOutcomeUnknownError } from "./errors";
+import {
+  DeferredReadUnavailableError,
+  LeaseConflictError,
+  RequestOutcomeUnknownError,
+} from "./errors";
 import { serializeError } from "./errorCause";
 import { DeterminismGuard } from "./guard";
 import { DormancyTracker } from "./dormancy";
@@ -129,6 +133,12 @@ export async function executeTick<TContext extends DurableContext, TOutput>(
     const writeError = ctx.getWriteError();
     if (writeError) throw writeError;
 
+    // A stored result that could not be read also ends the tick here. A
+    // failure that may pass ends it with no release; the next tick reads the
+    // result again. A missing or corrupt result fails the execution.
+    const readError = ctx.getReadError();
+    if (readError) throw readError;
+
     if (winner === "completed") {
       ctx.markReleased();
       const { done } = await client.release(executionId, {
@@ -155,14 +165,24 @@ export async function executeTick<TContext extends DurableContext, TOutput>(
   } catch (error) {
     // The sticky writeError covers user code that caught the SDK error and
     // threw its own: the tick still must not release over an unknown write.
+    // The sticky readError does the same for a stored result that could not
+    // be read for a reason that may pass: releasing as failed would end a run
+    // the next tick can continue.
     const writeError = ctx.getWriteError();
+    const readError = ctx.getReadError();
+    const retriableReadError =
+      readError instanceof DeferredReadUnavailableError ? readError : undefined;
     if (
       writeError ||
+      retriableReadError ||
       error instanceof RequestOutcomeUnknownError ||
       error instanceof LeaseConflictError
     ) {
-      throw writeError ?? error;
+      throw writeError ?? retriableReadError ?? error;
     }
+    // A stored result that is missing or corrupt fails the execution with
+    // that error, even when user code caught it and threw its own.
+    const failure = readError ?? error;
     ctx.markReleased();
     const { done } = await client.release(executionId, {
       lease_token: leaseToken,
@@ -170,9 +190,9 @@ export async function executeTick<TContext extends DurableContext, TOutput>(
       // The workflow has unwound out of GUARDED mode, so a StepExhaustedError's
       // guarded cause is transparent here: serialize the full chain (wrapper +
       // underlying error, stack, and props) for the host to report.
-      error: serializeError(error),
+      error: serializeError(failure),
     });
-    return { done, error: error as Error, executionId };
+    return { done, error: failure as Error, executionId };
   } finally {
     guard.setViolationCallback(undefined);
   }

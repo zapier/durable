@@ -289,6 +289,18 @@ export class DurableContext {
     return this.writeError;
   }
 
+  // Set when the stored result of a completed step could not be read, for any
+  // reason. The runner retries the tick only for a read that may pass. From
+  // then on the tick must not write or start anything, even if user code
+  // catches the error: code that carried on would start and save steps on a
+  // branch the run did not take when the result was readable.
+  private readError?: Error;
+
+  /** The first stored-result read that failed this tick, if any. */
+  getReadError(): Error | undefined {
+    return this.readError;
+  }
+
   /** Returns any checkpoint error that occurred during the tick. */
   getCheckpointError(): Error | undefined {
     return this.checkpointError;
@@ -402,6 +414,7 @@ export class DurableContext {
     operation: CheckpointRequest["operation"],
   ): Promise<Operation> {
     if (this.writeError) throw this.writeError;
+    if (this.readError) throw this.readError;
     const workId = `${INTERNAL_TRACKER_PREFIX}checkpoint-request:${++this.checkpointRequests}`;
     this.tracker.beginWork(workId);
     let response;
@@ -460,6 +473,8 @@ export class DurableContext {
   ): Operation | undefined {
     // Nothing new starts once the tick can no longer write.
     if (this.writeError) throw this.writeError;
+    // Nothing new starts once a stored result could not be read.
+    if (this.readError) throw this.readError;
     // Nothing new starts once the tick has released: it could not be saved.
     if (this.tickReleased) throw new TickReleasedError(name);
     // UUIDv5 encodes names as UTF-8; reject lone surrogates before user effects.
@@ -543,6 +558,10 @@ export class DurableContext {
           );
         }
         return bag[field] as T;
+      } catch (error) {
+        this.readError ??=
+          error instanceof Error ? error : new Error(String(error));
+        throw error;
       } finally {
         this.tracker.complete(hydrateWorkId);
       }
@@ -665,6 +684,11 @@ export class DurableContext {
                 max_attempts: maxAttempts,
                 next_retry_at: nextRetryAt,
               });
+            } catch (checkpointError) {
+              // The step is over even though its failure was not saved. Left
+              // ACTIVE, it would keep the tick from ever going dormant.
+              this.tracker.complete(name);
+              throw checkpointError;
             } finally {
               this.tracker.complete(checkpointWorkId);
             }
@@ -704,6 +728,9 @@ export class DurableContext {
                 retry_count: attempt,
                 max_attempts: maxAttempts,
               });
+            } catch (checkpointError) {
+              this.tracker.complete(name);
+              throw checkpointError;
             } finally {
               this.tracker.complete(checkpointWorkId);
             }

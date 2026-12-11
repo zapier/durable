@@ -7,14 +7,19 @@
  *
  * Resolution per operation:
  *   - If `presigned` is present, try the direct S3 GET.
- *   - On `ZapierPresignedUnavailableSignal` (403, expired, network) or
- *     `ResultCorruptError(checksum_mismatch)`, fall back to
- *     `fetchDeferred` — these are the only failures the server might
- *     succeed where the SDK didn't.
- *   - Other `ResultCorruptError` kinds and `ResultNotFoundError`
- *     propagate terminally; re-fetching server-side would just surface
- *     the same failure.
+ *   - On `ZapierPresignedUnavailableSignal` (403, expired, network), a
+ *     `ResultCorruptError` of kind `checksum_mismatch` or
+ *     `decompress_error`, or a `ResultNotFoundError` (S3 answered 404),
+ *     fall back to `fetchDeferred`. The server reads the object itself and
+ *     decodes it with its own zstd. For a missing object it answers 502, so
+ *     the tick is retried: a server that signed the URL for the wrong
+ *     bucket gets the same 404, and that has to stay recoverable.
+ *   - Other `ResultCorruptError` kinds propagate terminally; re-fetching
+ *     server-side would just surface the same failure.
  *   - If `presigned` is absent, go straight to `fetchDeferred`.
+ *   - After one direct GET ends in a `network` signal (a timeout or a
+ *     connection failure), go straight to `fetchDeferred` for the rest of
+ *     the tick, so each later read does not wait out the GET's timeout.
  *
  * Rejected fetches are evicted from the cache so a later call (e.g. in
  * a subsequent tick with a refreshed lease) can retry.
@@ -28,7 +33,7 @@ import {
   ZapierPresignedUnavailableSignal,
   type FetchedBundleFields,
 } from "./bundle";
-import { ResultCorruptError } from "../errors";
+import { ResultCorruptError, ResultNotFoundError } from "../errors";
 
 export interface ResolverDeps {
   presignedFetcher: (
@@ -44,6 +49,7 @@ export interface ResolverDeps {
 
 export class OperationBundleResolver {
   private readonly cache = new Map<string, Promise<FetchedBundleFields>>();
+  private skipPresigned = false;
 
   constructor(
     private readonly executionId: string,
@@ -69,7 +75,7 @@ export class OperationBundleResolver {
   }
 
   private async fetchBag(op: Operation): Promise<FetchedBundleFields> {
-    if (op.presigned) {
+    if (op.presigned && !this.skipPresigned) {
       try {
         return await this.deps.presignedFetcher(op.presigned, {
           executionId: this.executionId,
@@ -77,6 +83,12 @@ export class OperationBundleResolver {
         });
       } catch (err) {
         if (!shouldFallback(err)) throw err;
+        if (
+          err instanceof ZapierPresignedUnavailableSignal &&
+          err.status === "network"
+        ) {
+          this.skipPresigned = true;
+        }
         // fall through to deferredFetcher
       }
     }
@@ -95,8 +107,9 @@ function shouldFallback(err: unknown): boolean {
   // errors are constructed and caught within this bundle during operation
   // resolution, so a single class identity exists at the throw/catch site.
   if (err instanceof ZapierPresignedUnavailableSignal) return true;
-  if (err instanceof ResultCorruptError && err.kind === "checksum_mismatch") {
-    return true;
-  }
-  return false;
+  if (err instanceof ResultNotFoundError) return true;
+  return (
+    err instanceof ResultCorruptError &&
+    (err.kind === "checksum_mismatch" || err.kind === "decompress_error")
+  );
 }

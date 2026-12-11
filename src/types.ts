@@ -292,10 +292,15 @@ export interface DurableClient {
   /**
    * Optional: server-side fallback for externalized results. The runner
    * invokes this internally when a sentinel-bearing operation can't be
-   * fetched via its presigned URL (expired, 403, integrity mismatch).
+   * fetched via its presigned URL (expired, 403, integrity mismatch) or
+   * decoded after the fetch.
    * Clients that never produce sentinels (memory, filesystem) may omit
    * it; clients that do (the REST client against the durable execution
    * backend) must implement it.
+   *
+   * Throw `DeferredReadUnavailableError` when the read failed for a reason
+   * that may pass. The tick then ends without releasing the execution, so a
+   * later tick can read the result again.
    */
   fetchDeferred?: (
     executionId: string,

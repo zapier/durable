@@ -69,13 +69,16 @@ export type FetchedBundleFields = Record<string, unknown>;
  *
  * Throws:
  *   - `ZapierPresignedUnavailableSignal` — URL returned 403, expired before we
- *     could request, or the network call failed. Caller should fall back
- *     to `fetchDeferred`.
+ *     could request, the network call failed, or the connection dropped
+ *     before the body was fully read. Caller should fall back to
+ *     `fetchDeferred`.
  *   - `ResultNotFoundError` — URL returned 404. S3 object missing
- *     (lifecycle expiration, GDPR purge, writer/reader inconsistency).
- *     Terminal.
+ *     (lifecycle expiration, GDPR purge, writer/reader inconsistency), or
+ *     the URL was signed for the wrong bucket. Caller should fall back to
+ *     `fetchDeferred`.
  *   - `ResultCorruptError` — checksum mismatch or decompression failure.
- *     Terminal.
+ *     For the kinds `checksum_mismatch` and `decompress_error` the caller
+ *     should fall back to `fetchDeferred`, where the server decodes.
  *
  * The `fetch` parameter is injectable for tests; defaults to global fetch.
  */
@@ -130,7 +133,16 @@ export async function fetchAndDecodeBundle(
     );
   }
 
-  const compressed = new Uint8Array(await response.arrayBuffer());
+  let body: ArrayBuffer;
+  try {
+    body = await response.arrayBuffer();
+  } catch (cause) {
+    throw new ZapierPresignedUnavailableSignal(
+      "network",
+      `S3 body read failed: ${(cause as Error)?.message ?? "network error"}`,
+    );
+  }
+  const compressed = new Uint8Array(body);
 
   // Wire format is `sha256:<base64-of-32-byte-digest>`. Compare base64
   // strings directly — constant-time isn't load-bearing here (no HMAC),

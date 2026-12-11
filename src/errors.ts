@@ -96,6 +96,53 @@ export class RequestOutcomeUnknownError extends Error {
 }
 
 /**
+ * Thrown when the stored result of a completed step could not be read for a
+ * reason that may pass: the read ran out of attempts on a timeout, a network
+ * error, or a retriable status (5xx, 408, 429). The result is not known to be
+ * lost. The tick must stop without writing anything else and without
+ * releasing the execution, so a later tick can read the result again.
+ */
+const DEFERRED_READ_UNAVAILABLE_SYMBOL = Symbol.for(
+  "@zapier/zapier-durable/DeferredReadUnavailableError",
+);
+
+export class DeferredReadUnavailableError extends Error {
+  readonly executionId: string;
+  readonly operationId: string;
+  readonly attempts: number;
+
+  // Like LeaseConflictError: each entry point bundles its own copy of this
+  // class, and the context must recognize one thrown by the other copy.
+  static [Symbol.hasInstance](error: unknown): boolean {
+    if (this !== DeferredReadUnavailableError) {
+      return Function.prototype[Symbol.hasInstance].call(this, error);
+    }
+    return error instanceof Error && DEFERRED_READ_UNAVAILABLE_SYMBOL in error;
+  }
+
+  constructor(args: {
+    executionId: string;
+    operationId: string;
+    attempts: number;
+    lastError: string;
+  }) {
+    super(
+      `Could not read the stored result of operation ${args.operationId} after ` +
+        `${args.attempts} ${args.attempts === 1 ? "attempt" : "attempts"}. ` +
+        `This tick ends without releasing the execution, so a later tick can ` +
+        `read the result again. Last error: ${args.lastError}`,
+    );
+    this.name = "DeferredReadUnavailableError";
+    this.executionId = args.executionId;
+    this.operationId = args.operationId;
+    this.attempts = args.attempts;
+    Object.defineProperty(this, DEFERRED_READ_UNAVAILABLE_SYMBOL, {
+      value: true,
+    });
+  }
+}
+
+/**
  * Thrown when an operation name is reused with a different type (e.g., step vs wait).
  * This can only happen with non-deterministic control flow - which the DeterminismGuard
  * should catch first. If user somehow bypasses the guard (unguarded non-determinism source),
@@ -158,6 +205,10 @@ export class ResultTooLargeError extends Error {
   }
 }
 
+const RESULT_NOT_FOUND_SYMBOL = Symbol.for(
+  "@zapier/zapier-durable/ResultNotFoundError",
+);
+
 /**
  * Externalized result's S3 object is missing — sentinel points to a key
  * that returned 404 (or a fetchDeferred fallback returned not-found).
@@ -169,6 +220,16 @@ export class ResultNotFoundError extends Error {
   readonly executionId?: string;
   readonly operationId?: string;
   readonly correlationId?: string;
+
+  // Like LeaseConflictError: each entry point bundles its own copy of this
+  // class, and the context must recognize one a RestClient from the other
+  // copy threw.
+  static [Symbol.hasInstance](error: unknown): boolean {
+    if (this !== ResultNotFoundError) {
+      return Function.prototype[Symbol.hasInstance].call(this, error);
+    }
+    return error instanceof Error && RESULT_NOT_FOUND_SYMBOL in error;
+  }
 
   constructor(
     message: string,
@@ -183,6 +244,7 @@ export class ResultNotFoundError extends Error {
     this.executionId = args.executionId;
     this.operationId = args.operationId;
     this.correlationId = args.correlationId;
+    Object.defineProperty(this, RESULT_NOT_FOUND_SYMBOL, { value: true });
   }
 }
 
@@ -190,13 +252,16 @@ export class ResultNotFoundError extends Error {
  * Externalized result failed integrity verification. `kind` discriminates
  * the failure mode so callers can branch on it for diagnostics. Terminal —
  * the SDK does not retry, since retry would surface the same corruption.
+ * `unreadable_on_server` is the server's report that the bytes it read
+ * failed its checksum or would not decode.
  */
 export class ResultCorruptError extends Error {
   readonly kind:
     | "checksum_mismatch"
     | "decompress_error"
     | "zstd_version_mismatch"
-    | "envelope_sig_invalid";
+    | "envelope_sig_invalid"
+    | "unreadable_on_server";
   readonly executionId?: string;
   readonly operationId?: string;
   readonly correlationId?: string;
@@ -208,7 +273,8 @@ export class ResultCorruptError extends Error {
         | "checksum_mismatch"
         | "decompress_error"
         | "zstd_version_mismatch"
-        | "envelope_sig_invalid";
+        | "envelope_sig_invalid"
+        | "unreadable_on_server";
       executionId?: string;
       operationId?: string;
       correlationId?: string;
@@ -432,6 +498,7 @@ export function isSdkError(error: unknown): boolean {
     error instanceof StepExhaustedError ||
     error instanceof LeaseConflictError ||
     error instanceof RequestOutcomeUnknownError ||
+    error instanceof DeferredReadUnavailableError ||
     error instanceof OperationTypeMismatchError ||
     error instanceof ResultTooLargeError ||
     error instanceof ResultNotFoundError ||

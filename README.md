@@ -231,6 +231,21 @@ await ctx.step({ name, run, outputSchema?, maxAttempts?, retryDelaySeconds? })
 - `maxAttempts?: number` - Optional max retry attempts on failure
 - `retryDelaySeconds?: number` - Optional base delay between retries (backs off exponentially)
 
+On Zapier's runner, a replay reads each completed step's result back from the
+journal. When that read fails for a reason that may pass (a timeout, a network
+error, or a 5xx, 408 or 429 response), the step throws
+`DeferredReadUnavailableError`. Catching it does not let the workflow carry on:
+the tick ends without failing the execution, the durable call rejects with the
+same error, and a later tick reads the result again. A result that the runner
+cannot find in its storage is retried this way too, and the run fails once the
+runner stops retrying the tick.
+
+When a read finds the result corrupt, the step throws `ResultCorruptError`.
+When the runner has no record of the step, it throws `ResultNotFoundError`. Any
+other read failure that will not pass throws the error from the read. Catching
+any of these does not let the workflow carry on: the execution fails with that
+error.
+
 ### `ctx.createCallback`
 
 Create a callback that can be awaited later. Returns `[promise, callbackUrl]`.

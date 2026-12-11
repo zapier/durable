@@ -53,6 +53,7 @@ export {
   StepExhaustedError,
   LeaseConflictError,
   RequestOutcomeUnknownError,
+  DeferredReadUnavailableError,
   TickReleasedError,
   OperationTypeMismatchError,
   ResultTooLargeError,

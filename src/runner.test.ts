@@ -32,6 +32,7 @@ import { inspect } from "node:util";
 import {
   CallbackConflictError,
   CallbackExpiredError,
+  DeferredReadUnavailableError,
   DuplicateNameError,
   LeaseConflictError,
   NestedStepError,
@@ -39,6 +40,8 @@ import {
   OperationTypeMismatchError,
   ReservedOperationNameError,
   RequestOutcomeUnknownError,
+  ResultCorruptError,
+  ResultNotFoundError,
   WireVersionMismatchError,
 } from "./errors";
 import { DeterminismViolation } from "./guard";
@@ -4476,5 +4479,509 @@ describe("Unknown request outcome", () => {
     ).rejects.toBeInstanceOf(RequestOutcomeUnknownError);
 
     expect(calls).toEqual(["release completed"]);
+  });
+});
+
+// RestClient throws DeferredReadUnavailableError when the stored result of a
+// completed step cannot be read for a reason that may pass. The result may be
+// readable minutes later, so the tick must stop without a release: a failed
+// release would end an execution the next tick can continue. User code that
+// catches the error must not start or save anything either, because it would
+// be on a branch the execution did not take when the result was readable.
+describe("Stored result that cannot be read", () => {
+  function storedStep(name: string): Operation {
+    return {
+      id: `op-${name}`,
+      execution_id: "exec-1",
+      name,
+      type: "step",
+      status: "completed",
+      // No presigned block, so the resolver goes straight to fetchDeferred.
+      result: "zd-ext:v1:fake.sentinel",
+      retry_count: 0,
+      created_at: new Date().toISOString(),
+    };
+  }
+
+  function unavailable(operationId: string): DeferredReadUnavailableError {
+    return new DeferredReadUnavailableError({
+      executionId: "exec-1",
+      operationId,
+      attempts: 3,
+      lastError: '{"error":"bad_gateway"}',
+    });
+  }
+
+  /** A server whose journal is `operations`, recording every write it gets. */
+  function journalClient(
+    operations: Operation[],
+    fetchDeferred: NonNullable<DurableClient["fetchDeferred"]>,
+  ) {
+    const calls: string[] = [];
+    const execution: Execution = {
+      id: "exec-1",
+      name: "stored",
+      status: "running",
+      input: {},
+      created_at: new Date().toISOString(),
+    };
+    const client: DurableClient = {
+      callbackBaseUrl: "memory://callbacks",
+      create: async () => ({
+        id: execution.id,
+        name: execution.name,
+        status: "running",
+        created_at: execution.created_at,
+      }),
+      checkout: async () => ({
+        leased: true,
+        lease_token: "lease-1",
+        execution,
+        operations,
+      }),
+      checkpoint: async (_id, req) => {
+        calls.push(`checkpoint ${req.operation.name} ${req.operation.status}`);
+        return {
+          ok: true,
+          operation: {
+            ...req.operation,
+            id: `op-${req.operation.name}`,
+            execution_id: execution.id,
+            retry_count: req.operation.retry_count ?? 0,
+            created_at: execution.created_at,
+          },
+        };
+      },
+      release: async (_id, req) => {
+        calls.push(`release ${req.status}`);
+        return { ok: true, done: req.status !== "waiting" };
+      },
+      callback: async () => ({ ok: true }),
+      fetchDeferred,
+    };
+    return { client, calls };
+  }
+
+  it("ends the tick without a release", async () => {
+    const { client, calls } = journalClient([storedStep("load")], async () => {
+      throw unavailable("op-load");
+    });
+    const durable = defineDurable("stored", async (ctx) =>
+      ctx.step("load", async () => "should-not-run"),
+    );
+
+    const error = await runTick(durable, {
+      client,
+      executionId: "exec-1",
+    }).catch((e: unknown) => e);
+
+    expect(error).toBeInstanceOf(DeferredReadUnavailableError);
+    expect((error as Error).name).toBe("DeferredReadUnavailableError");
+    expect(calls).toEqual([]);
+  });
+
+  it("reads the result again on the next tick", async () => {
+    let reads = 0;
+    const { client, calls } = journalClient([storedStep("load")], async () => {
+      if (++reads === 1) throw unavailable("op-load");
+      return { fields: { result: { rows: 3 } } };
+    });
+    const durable = defineDurable("stored", async (ctx) =>
+      ctx.step("load", async () => "should-not-run"),
+    );
+
+    await expect(
+      runTick(durable, { client, executionId: "exec-1" }),
+    ).rejects.toBeInstanceOf(DeferredReadUnavailableError);
+    const next = await runTick(durable, { client, executionId: "exec-1" });
+
+    expect(next).toMatchObject({ done: true, result: { rows: 3 } });
+    expect(calls).toEqual(["release completed"]);
+  });
+
+  it("stops user code that catches the read error from starting a new step", async () => {
+    const { client, calls } = journalClient([storedStep("load")], async () => {
+      throw unavailable("op-load");
+    });
+    let fallbackRuns = 0;
+    const durable = defineDurable("swallow", async (ctx) => {
+      let rows: unknown;
+      try {
+        rows = await ctx.step("load", async () => "should-not-run");
+      } catch {
+        // user code swallows the error and takes another branch
+      }
+      return ctx.step("fallback", async () => {
+        fallbackRuns++;
+        return rows ?? "none";
+      });
+    });
+
+    await expect(
+      runTick(durable, { client, executionId: "exec-1" }),
+    ).rejects.toBeInstanceOf(DeferredReadUnavailableError);
+
+    expect(fallbackRuns).toBe(0);
+    expect(calls).toEqual([]);
+  });
+
+  it("does not complete the execution when user code catches the read error and returns", async () => {
+    const { client, calls } = journalClient([storedStep("load")], async () => {
+      throw unavailable("op-load");
+    });
+    const durable = defineDurable("default", async (ctx) => {
+      try {
+        return await ctx.step("load", async () => "should-not-run");
+      } catch {
+        return "default";
+      }
+    });
+
+    await expect(
+      runTick(durable, { client, executionId: "exec-1" }),
+    ).rejects.toBeInstanceOf(DeferredReadUnavailableError);
+
+    expect(calls).toEqual([]);
+  });
+
+  it("does not fail the execution when user code replaces the read error with its own", async () => {
+    const { client, calls } = journalClient([storedStep("load")], async () => {
+      throw unavailable("op-load");
+    });
+    const durable = defineDurable("rethrow", async (ctx) => {
+      try {
+        return await ctx.step("load", async () => "should-not-run");
+      } catch {
+        throw new Error("load failed");
+      }
+    });
+
+    await expect(
+      runTick(durable, { client, executionId: "exec-1" }),
+    ).rejects.toBeInstanceOf(DeferredReadUnavailableError);
+
+    expect(calls).toEqual([]);
+  });
+
+  it("does not release as waiting when user code catches the read error and suspends", async () => {
+    const pendingCallback: Operation = {
+      id: "op-approval",
+      execution_id: "exec-1",
+      name: "approval",
+      type: "callback",
+      status: "pending",
+      callback_token: "tok-approval",
+      retry_count: 0,
+      created_at: new Date().toISOString(),
+    };
+    const { client, calls } = journalClient(
+      [pendingCallback, storedStep("load")],
+      async () => {
+        throw unavailable("op-load");
+      },
+    );
+    const durable = defineDurable("suspend", async (ctx) => {
+      const [approval] = await ctx.createCallback("approval");
+      await ctx.step("load", async () => "should-not-run").catch(() => {});
+      // The callback is still pending, so the tick goes dormant here.
+      await approval;
+      return "unreached";
+    });
+
+    await expect(
+      runTick(durable, { client, executionId: "exec-1", settleDelayMs: 10 }),
+    ).rejects.toBeInstanceOf(DeferredReadUnavailableError);
+
+    expect(calls).toEqual([]);
+  });
+
+  it("does not save a step that was running when the read failed", async () => {
+    let failRead: (error: Error) => void = () => {};
+    const { client, calls } = journalClient(
+      [storedStep("load")],
+      () =>
+        new Promise<never>((_resolve, reject) => {
+          failRead = reject;
+        }),
+    );
+    const durable = defineDurable("parallel", async (ctx) => {
+      const settled = await Promise.allSettled([
+        ctx.step("load", async () => "should-not-run"),
+        ctx.step("charge", async () => {
+          // The read fails while this step's body is still running.
+          failRead(unavailable("op-load"));
+          await new Promise((resolve) => setTimeout(resolve, 5));
+          return "ch_123";
+        }),
+      ]);
+      return settled.map((outcome) => outcome.status);
+    });
+
+    await expect(
+      runTick(durable, { client, executionId: "exec-1" }),
+    ).rejects.toBeInstanceOf(DeferredReadUnavailableError);
+
+    expect(calls).toEqual([]);
+  });
+
+  it("stops user code that catches the read error from starting a wait or a callback", async () => {
+    const { client, calls } = journalClient([storedStep("load")], async () => {
+      throw unavailable("op-load");
+    });
+    const started: string[] = [];
+    let waitError: unknown;
+    const durable = defineDurable("swallow-suspend", async (ctx) => {
+      await ctx.step("load", async () => "should-not-run").catch(() => {});
+      try {
+        ctx.wait("pause", 60);
+        started.push("wait");
+      } catch (error) {
+        waitError = error;
+      }
+      await ctx.createCallback("approval");
+      started.push("callback");
+    });
+
+    await expect(
+      runTick(durable, { client, executionId: "exec-1" }),
+    ).rejects.toBeInstanceOf(DeferredReadUnavailableError);
+
+    expect(waitError).toBeInstanceOf(DeferredReadUnavailableError);
+    expect(started).toEqual([]);
+    expect(calls).toEqual([]);
+  });
+
+  it("ends the tick when a step that was running fails and user code then suspends", async () => {
+    const pendingCallback: Operation = {
+      id: "op-approval",
+      execution_id: "exec-1",
+      name: "approval",
+      type: "callback",
+      status: "pending",
+      callback_token: "tok-approval",
+      retry_count: 0,
+      created_at: new Date().toISOString(),
+    };
+    const { client, calls } = journalClient(
+      [pendingCallback, storedStep("load")],
+      async () => {
+        throw unavailable("op-load");
+      },
+    );
+    const durable = defineDurable("parallel-failure", async (ctx) => {
+      const [approval] = await ctx.createCallback("approval");
+      await Promise.allSettled([
+        ctx.step("load", async () => "should-not-run"),
+        ctx.step("flaky", async () => {
+          // Fails after the read has failed, so its failure cannot be saved.
+          await new Promise((resolve) => setTimeout(resolve, 5));
+          throw new Error("boom");
+        }),
+      ]);
+      await approval;
+      return "unreached";
+    });
+
+    await expect(
+      runTick(durable, { client, executionId: "exec-1", settleDelayMs: 10 }),
+    ).rejects.toBeInstanceOf(DeferredReadUnavailableError);
+
+    expect(calls).toEqual([]);
+  });
+
+  it("ends the tick without a release when the read error comes from another copy of the package", async () => {
+    // Each package entry point bundles its own copy of errors.ts, so a
+    // RestClient built from "@zapier/zapier-durable" throws a class that the
+    // runner from "@zapier/zapier-durable/runner" did not define.
+    vi.resetModules();
+    const other = await import("./errors");
+    expect(other.DeferredReadUnavailableError).not.toBe(
+      DeferredReadUnavailableError,
+    );
+    const { client, calls } = journalClient([storedStep("load")], async () => {
+      throw new other.DeferredReadUnavailableError({
+        executionId: "exec-1",
+        operationId: "op-load",
+        attempts: 3,
+        lastError: "timeout",
+      });
+    });
+    const durable = defineDurable("other-copy", async (ctx) => {
+      await ctx.step("load", async () => "should-not-run").catch(() => {});
+      return "default";
+    });
+
+    await expect(
+      runTick(durable, { client, executionId: "exec-1" }),
+    ).rejects.toBeInstanceOf(DeferredReadUnavailableError);
+
+    expect(calls).toEqual([]);
+  });
+
+  it("still fails the execution on a read error that will not pass", async () => {
+    const { client, calls } = journalClient([storedStep("load")], async () => {
+      throw new Error('fetchDeferred failed: {"error":"unprocessable"}');
+    });
+    const durable = defineDurable("terminal", async (ctx) =>
+      ctx.step("load", async () => "should-not-run"),
+    );
+
+    const result = await runTick(durable, { client, executionId: "exec-1" });
+
+    expect(result.error?.message).toMatch(/unprocessable/);
+    expect(calls).toEqual(["release failed"]);
+  });
+
+  it("fails the execution when user code catches a read error that is not one of the named classes", async () => {
+    const { client, calls } = journalClient([storedStep("load")], async () => {
+      throw new Error("fetchDeferred failed: 400");
+    });
+    let fallbackRuns = 0;
+    const durable = defineDurable("swallow-plain", async (ctx) => {
+      try {
+        await ctx.step("load", async () => "should-not-run");
+      } catch {
+        // user code swallows the error and takes another branch
+      }
+      return ctx.step("fallback", async () => {
+        fallbackRuns++;
+        return "none";
+      });
+    });
+
+    const result = await runTick(durable, { client, executionId: "exec-1" });
+
+    expect(result.error?.message).toMatch(/fetchDeferred failed: 400/);
+    expect(fallbackRuns).toBe(0);
+    expect(calls).toEqual(["release failed"]);
+  });
+
+  // A missing or corrupt result will not come back, so the execution fails
+  // with that error. User code that catches it must not carry on: it would
+  // be on a branch the execution did not take when the result was readable.
+  it.each([
+    [
+      "ResultNotFoundError",
+      () => new ResultNotFoundError("missing", { operationId: "op-load" }),
+    ],
+    [
+      "ResultCorruptError",
+      () =>
+        new ResultCorruptError("bad bundle", {
+          kind: "decompress_error",
+          operationId: "op-load",
+        }),
+    ],
+  ])(
+    "fails the execution with a %s that user code caught before starting a new step",
+    async (name, makeError) => {
+      const readError = makeError();
+      const { client, calls } = journalClient(
+        [storedStep("load")],
+        async () => {
+          throw readError;
+        },
+      );
+      const release = vi.spyOn(client, "release");
+      let fallbackRuns = 0;
+      const durable = defineDurable("swallow", async (ctx) => {
+        try {
+          await ctx.step("load", async () => "should-not-run");
+        } catch {
+          // user code swallows the error and takes another branch
+        }
+        return ctx.step("fallback", async () => {
+          fallbackRuns++;
+          return "none";
+        });
+      });
+
+      const result = await runTick(durable, { client, executionId: "exec-1" });
+
+      expect(result.error).toBe(readError);
+      expect(fallbackRuns).toBe(0);
+      expect(calls).toEqual(["release failed"]);
+      expect(release).toHaveBeenCalledWith(
+        "exec-1",
+        expect.objectContaining({
+          status: "failed",
+          error: expect.objectContaining({ name }),
+        }),
+      );
+    },
+  );
+
+  it("fails the execution when user code catches a missing result and returns", async () => {
+    const readError = new ResultNotFoundError("missing");
+    const { client, calls } = journalClient([storedStep("load")], async () => {
+      throw readError;
+    });
+    const durable = defineDurable("default", async (ctx) => {
+      try {
+        return await ctx.step("load", async () => "should-not-run");
+      } catch {
+        return "default";
+      }
+    });
+
+    const result = await runTick(durable, { client, executionId: "exec-1" });
+
+    expect(result.error).toBe(readError);
+    expect(result.result).toBeUndefined();
+    expect(calls).toEqual(["release failed"]);
+  });
+
+  it("fails the execution with the missing result when user code replaces it with its own error", async () => {
+    const readError = new ResultNotFoundError("missing");
+    const { client, calls } = journalClient([storedStep("load")], async () => {
+      throw readError;
+    });
+    const durable = defineDurable("rethrow", async (ctx) => {
+      try {
+        return await ctx.step("load", async () => "should-not-run");
+      } catch {
+        throw new Error("load failed");
+      }
+    });
+
+    const result = await runTick(durable, { client, executionId: "exec-1" });
+
+    expect(result.error).toBe(readError);
+    expect(calls).toEqual(["release failed"]);
+  });
+
+  it("fails the execution when the stored bundle lacks the result and user code catches that", async () => {
+    const { client, calls } = journalClient([storedStep("load")], async () => ({
+      fields: {},
+    }));
+    const durable = defineDurable("missing-field", async (ctx) => {
+      await ctx.step("load", async () => "should-not-run").catch(() => {});
+      return ctx.step("fallback", async () => "none");
+    });
+
+    const result = await runTick(durable, { client, executionId: "exec-1" });
+
+    expect(result.error).toBeInstanceOf(ResultCorruptError);
+    expect(calls).toEqual(["release failed"]);
+  });
+
+  it("fails the execution on a missing result thrown by another copy of the package", async () => {
+    // RestClient throws ResultNotFoundError on a 404, and it can come from
+    // another entry point's copy of errors.ts.
+    vi.resetModules();
+    const other = await import("./errors");
+    expect(other.ResultNotFoundError).not.toBe(ResultNotFoundError);
+    const { client, calls } = journalClient([storedStep("load")], async () => {
+      throw new other.ResultNotFoundError("missing");
+    });
+    const durable = defineDurable("other-copy", async (ctx) => {
+      await ctx.step("load", async () => "should-not-run").catch(() => {});
+      return "default";
+    });
+
+    const result = await runTick(durable, { client, executionId: "exec-1" });
+
+    expect(result.error).toBeInstanceOf(ResultNotFoundError);
+    expect(calls).toEqual(["release failed"]);
   });
 });

@@ -141,7 +141,7 @@ describe("fetchAndDecodeBundle", () => {
     });
   });
 
-  it("404 → ResultNotFoundError (terminal)", async () => {
+  it("404 → ResultNotFoundError", async () => {
     const fetchImpl = vi
       .fn()
       .mockResolvedValue(new Response("", { status: 404 }));
@@ -153,6 +153,46 @@ describe("fetchAndDecodeBundle", () => {
 
   it("network error → ZapierPresignedUnavailableSignal", async () => {
     const fetchImpl = vi.fn().mockRejectedValue(new Error("ECONNRESET"));
+
+    await expect(
+      fetchAndDecodeBundle(makeBlock(), scope, fetchImpl),
+    ).rejects.toMatchObject({
+      name: "ZapierPresignedUnavailableSignal",
+      status: "network",
+    });
+  });
+
+  it("connection reset after the headers → ZapierPresignedUnavailableSignal", async () => {
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new Uint8Array([1, 2, 3]));
+        controller.error(new TypeError("terminated"));
+      },
+    });
+    const fetchImpl = vi
+      .fn()
+      .mockResolvedValue(new Response(stream, { status: 200 }));
+
+    await expect(
+      fetchAndDecodeBundle(makeBlock(), scope, fetchImpl),
+    ).rejects.toMatchObject({
+      name: "ZapierPresignedUnavailableSignal",
+      status: "network",
+      message: expect.stringContaining("S3 body read failed: terminated"),
+    });
+  });
+
+  it("body read timeout after the headers → ZapierPresignedUnavailableSignal", async () => {
+    // AbortSignal.timeout does not run on vitest fake timers, so the stub
+    // rejects the body read with the error Node raises when it fires.
+    const response = new Response(new Uint8Array([1]), { status: 200 });
+    vi.spyOn(response, "arrayBuffer").mockRejectedValue(
+      new DOMException(
+        "The operation was aborted due to timeout",
+        "TimeoutError",
+      ),
+    );
+    const fetchImpl = vi.fn().mockResolvedValue(response);
 
     await expect(
       fetchAndDecodeBundle(makeBlock(), scope, fetchImpl),

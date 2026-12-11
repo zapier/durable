@@ -115,7 +115,7 @@ describe("OperationBundleResolver", () => {
     expect(bag).toEqual({ result: "recovered" });
   });
 
-  it("does NOT fall back on decompress_error (terminal)", async () => {
+  it("falls back on decompress_error, where the server decodes", async () => {
     const presignedFetcher = vi.fn().mockRejectedValue(
       new ResultCorruptError("bad zstd", {
         kind: "decompress_error",
@@ -123,36 +123,90 @@ describe("OperationBundleResolver", () => {
         operationId: "op-a",
       }),
     );
-    const deferredFetcher = vi.fn();
+    const deferredFetcher = vi
+      .fn()
+      .mockResolvedValue({ fields: { result: "decoded-by-server" } });
+    const resolver = makeResolver({ presignedFetcher, deferredFetcher });
+
+    const bag = await resolver.resolve(
+      makeOp({ id: "op-a", result: SENTINEL, presigned: presignedBlock }),
+    );
+
+    expect(bag).toEqual({ result: "decoded-by-server" });
+    expect(deferredFetcher).toHaveBeenCalledExactlyOnceWith(
+      "exec-1",
+      "op-a",
+      "lease-1",
+    );
+  });
+
+  it("surfaces the fetchDeferred error when the server cannot decode it either", async () => {
+    const presignedFetcher = vi.fn().mockRejectedValue(
+      new ResultCorruptError("bad zstd", {
+        kind: "decompress_error",
+        executionId: "exec-1",
+        operationId: "op-a",
+      }),
+    );
+    const deferredFetcher = vi
+      .fn()
+      .mockRejectedValue(new Error("fetchDeferred failed"));
     const resolver = makeResolver({ presignedFetcher, deferredFetcher });
 
     await expect(
       resolver.resolve(
         makeOp({ id: "op-a", result: SENTINEL, presigned: presignedBlock }),
       ),
-    ).rejects.toMatchObject({
-      name: "ResultCorruptError",
-      kind: "decompress_error",
-    });
-    expect(deferredFetcher).not.toHaveBeenCalled();
+    ).rejects.toThrow("fetchDeferred failed");
   });
 
-  it("does NOT fall back on ResultNotFoundError (terminal)", async () => {
+  it.each(["zstd_version_mismatch", "envelope_sig_invalid"] as const)(
+    "does NOT fall back on %s (terminal)",
+    async (kind) => {
+      const presignedFetcher = vi.fn().mockRejectedValue(
+        new ResultCorruptError("unusable", {
+          kind,
+          executionId: "exec-1",
+          operationId: "op-a",
+        }),
+      );
+      const deferredFetcher = vi.fn();
+      const resolver = makeResolver({ presignedFetcher, deferredFetcher });
+
+      await expect(
+        resolver.resolve(
+          makeOp({ id: "op-a", result: SENTINEL, presigned: presignedBlock }),
+        ),
+      ).rejects.toMatchObject({ name: "ResultCorruptError", kind });
+      expect(deferredFetcher).not.toHaveBeenCalled();
+    },
+  );
+
+  // A server that signed the URL for the wrong bucket gets a 404 from S3 for
+  // every stored result. The server's own read answers 502 for a missing
+  // object, which retries the tick.
+  it("falls back to fetchDeferred when S3 answers 404", async () => {
     const presignedFetcher = vi.fn().mockRejectedValue(
       new ResultNotFoundError("missing", {
         executionId: "exec-1",
         operationId: "op-a",
       }),
     );
-    const deferredFetcher = vi.fn();
+    const deferredFetcher = vi
+      .fn()
+      .mockResolvedValue({ fields: { result: "read-by-server" } });
     const resolver = makeResolver({ presignedFetcher, deferredFetcher });
 
-    await expect(
-      resolver.resolve(
-        makeOp({ id: "op-a", result: SENTINEL, presigned: presignedBlock }),
-      ),
-    ).rejects.toBeInstanceOf(ResultNotFoundError);
-    expect(deferredFetcher).not.toHaveBeenCalled();
+    const bag = await resolver.resolve(
+      makeOp({ id: "op-a", result: SENTINEL, presigned: presignedBlock }),
+    );
+
+    expect(bag).toEqual({ result: "read-by-server" });
+    expect(deferredFetcher).toHaveBeenCalledExactlyOnceWith(
+      "exec-1",
+      "op-a",
+      "lease-1",
+    );
   });
 
   it("caches successful resolution per operation_id", async () => {
@@ -211,13 +265,11 @@ describe("OperationBundleResolver", () => {
   it("evicts rejected fetches so a later call can retry", async () => {
     const presignedFetcher = vi
       .fn()
-      .mockRejectedValueOnce(
-        new ZapierPresignedUnavailableSignal("network", "x"),
-      )
+      .mockRejectedValueOnce(new ZapierPresignedUnavailableSignal(403, "x"))
       .mockResolvedValueOnce({ result: "second-try" });
     const deferredFetcher = vi
       .fn()
-      // First call: network failure on presigned, fallback also fails.
+      // First call: 403 on presigned, fallback also fails.
       .mockRejectedValueOnce(new Error("transient"))
       // Second call: presigned succeeds (mockResolvedValueOnce above).
       .mockResolvedValue({ fields: { result: "unused" } });
@@ -231,5 +283,117 @@ describe("OperationBundleResolver", () => {
     await expect(resolver.resolve(op)).rejects.toThrow("transient");
     const bag = await resolver.resolve(op);
     expect(bag).toEqual({ result: "second-try" });
+  });
+
+  it("skips the presigned path for later operations after a network signal", async () => {
+    const presignedFetcher = vi
+      .fn()
+      .mockRejectedValue(
+        new ZapierPresignedUnavailableSignal("network", "S3 GET timed out"),
+      );
+    const deferredFetcher = vi
+      .fn()
+      .mockResolvedValueOnce({ fields: { result: "a" } })
+      .mockResolvedValueOnce({ fields: { result: "b" } });
+    const resolver = makeResolver({ presignedFetcher, deferredFetcher });
+
+    const a = await resolver.resolve(
+      makeOp({ id: "op-a", result: SENTINEL, presigned: presignedBlock }),
+    );
+    const b = await resolver.resolve(
+      makeOp({ id: "op-b", result: SENTINEL, presigned: presignedBlock }),
+    );
+
+    expect(a).toEqual({ result: "a" });
+    expect(b).toEqual({ result: "b" });
+    expect(presignedFetcher).toHaveBeenCalledOnce();
+    expect(deferredFetcher).toHaveBeenCalledTimes(2);
+    expect(deferredFetcher).toHaveBeenLastCalledWith(
+      "exec-1",
+      "op-b",
+      "lease-1",
+    );
+  });
+
+  it("falls back to the deferred fetcher and skips later direct reads when the body read fails", async () => {
+    const presignedFetcher = vi
+      .fn()
+      .mockRejectedValue(
+        new ZapierPresignedUnavailableSignal(
+          "network",
+          "S3 body read failed: terminated",
+        ),
+      );
+    const deferredFetcher = vi
+      .fn()
+      .mockResolvedValueOnce({ fields: { result: "a" } })
+      .mockResolvedValueOnce({ fields: { result: "b" } });
+    const resolver = makeResolver({ presignedFetcher, deferredFetcher });
+
+    const a = await resolver.resolve(
+      makeOp({ id: "op-a", result: SENTINEL, presigned: presignedBlock }),
+    );
+    const b = await resolver.resolve(
+      makeOp({ id: "op-b", result: SENTINEL, presigned: presignedBlock }),
+    );
+
+    expect(a).toEqual({ result: "a" });
+    expect(b).toEqual({ result: "b" });
+    expect(presignedFetcher).toHaveBeenCalledOnce();
+    expect(deferredFetcher).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([403, "expired"] as const)(
+    "keeps trying the presigned path after a %s signal",
+    async (status) => {
+      const presignedFetcher = vi
+        .fn()
+        .mockRejectedValueOnce(
+          new ZapierPresignedUnavailableSignal(status, "unusable URL"),
+        )
+        .mockResolvedValueOnce({ result: "b" });
+      const deferredFetcher = vi
+        .fn()
+        .mockResolvedValue({ fields: { result: "a" } });
+      const resolver = makeResolver({ presignedFetcher, deferredFetcher });
+
+      await resolver.resolve(
+        makeOp({ id: "op-a", result: SENTINEL, presigned: presignedBlock }),
+      );
+      const b = await resolver.resolve(
+        makeOp({ id: "op-b", result: SENTINEL, presigned: presignedBlock }),
+      );
+
+      expect(b).toEqual({ result: "b" });
+      expect(presignedFetcher).toHaveBeenCalledTimes(2);
+      expect(deferredFetcher).toHaveBeenCalledOnce();
+    },
+  );
+
+  it("tries the presigned path again in a new resolver", async () => {
+    const presignedFetcher = vi
+      .fn()
+      .mockRejectedValueOnce(
+        new ZapierPresignedUnavailableSignal("network", "S3 GET timed out"),
+      )
+      .mockResolvedValueOnce({ result: "direct" });
+    const deferredFetcher = vi
+      .fn()
+      .mockResolvedValue({ fields: { result: "fallback" } });
+    const op = makeOp({
+      id: "op-a",
+      result: SENTINEL,
+      presigned: presignedBlock,
+    });
+
+    await makeResolver({ presignedFetcher, deferredFetcher }).resolve(op);
+    // runTick builds one resolver per tick.
+    const next = await makeResolver({
+      presignedFetcher,
+      deferredFetcher,
+    }).resolve(op);
+
+    expect(next).toEqual({ result: "direct" });
+    expect(presignedFetcher).toHaveBeenCalledTimes(2);
   });
 });

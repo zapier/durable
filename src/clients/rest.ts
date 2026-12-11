@@ -22,17 +22,21 @@ import type {
 } from "../types";
 import {
   CAPABILITY_HEADER,
+  CapabilityDeferredReadRetryV1,
   CapabilityPresignedV1,
+  STORED_RESULT_CORRUPT_CODE,
 } from "../externalization/constants";
 import { SDK_WIRE_VERSION_MAX, WIRE_VERSION_HEADER } from "../wire-version";
 import {
   CallbackCancelledError,
   CallbackConflictError,
   CallbackExpiredError,
+  DeferredReadUnavailableError,
   ExecutionTerminalError,
   IdempotencyConflictError,
   LeaseConflictError,
   RequestOutcomeUnknownError,
+  ResultCorruptError,
   ResultNotFoundError,
   WireVersionMismatchError,
 } from "../errors";
@@ -138,6 +142,34 @@ export function isHttpRetriable(status: number | undefined): boolean {
   if (status === 408) return true; // Request timeout
   if (status === 429) return true; // Rate limited
   return false;
+}
+
+/**
+ * True for the body of the 502 that `fetch_deferred` sends a client that did
+ * not advertise `presigned-result-v1` when the result is over the size the
+ * server returns inline.
+ */
+function isLegacySizeLimitBody(body: unknown): boolean {
+  return (
+    typeof body === "object" &&
+    body !== null &&
+    (body as { error?: unknown }).error === "result_too_large_for_legacy_sdk"
+  );
+}
+
+/** True when a JSON:API error body from the server holds an error with `code`. */
+function hasErrorCode(body: unknown, code: string): boolean {
+  if (typeof body !== "object" || body === null) return false;
+  const errors = (body as { errors?: unknown }).errors;
+  return (
+    Array.isArray(errors) &&
+    errors.some(
+      (e) =>
+        typeof e === "object" &&
+        e !== null &&
+        (e as { code?: unknown }).code === code,
+    )
+  );
 }
 
 /**
@@ -352,9 +384,11 @@ export interface RestClientOptions {
   /** HTTP retry configuration for transient failures (false to disable) */
   httpRetry?: Partial<HttpRetryConfig> | false;
   /**
-   * Opt out of advertising the `presigned-result-v1` capability. With the
-   * header absent, the server omits `presigned` blocks on externalized
-   * operations and the SDK falls back to `fetchDeferred` for every read.
+   * Opt out of advertising the `presigned-result-v1` capability. Without
+   * it, the server omits `presigned` blocks on externalized operations and
+   * the SDK falls back to `fetchDeferred` for every read. The server returns
+   * a result through `fetchDeferred` only up to a size limit, and a read of
+   * a larger one fails the execution.
    * Use for restricted-egress environments that cannot reach S3 directly.
    *
    * Note: this does *not* disable the read-side hydration pass — the SDK
@@ -421,9 +455,10 @@ export class RestClient implements DurableClient {
       headers["Authorization"] = `Bearer ${token}`;
     }
 
-    if (!options.disablePresignedCapability) {
-      headers[CAPABILITY_HEADER] = CapabilityPresignedV1;
-    }
+    headers[CAPABILITY_HEADER] = [
+      ...(options.disablePresignedCapability ? [] : [CapabilityPresignedV1]),
+      CapabilityDeferredReadRetryV1,
+    ].join(", ");
 
     headers[WIRE_VERSION_HEADER] = String(SDK_WIRE_VERSION_MAX);
 
@@ -688,6 +723,14 @@ export class RestClient implements DurableClient {
    * decompresses the S3 bundle and returns the full field bag inline.
    * Used when the SDK has no capability header, when the presigned URL
    * has expired/403'd, or when verification of the presigned path failed.
+   *
+   * Throws `ResultNotFoundError` on a 404, and `DeferredReadUnavailableError`
+   * when the attempts end on a timeout, a network error or a retriable
+   * status. A 500 with the code `stored-result-corrupt` throws
+   * `ResultCorruptError`. Any other status throws a plain `Error`. So does the 502 the
+   * server sends a client that did not advertise `presigned-result-v1` for a
+   * result over the size it returns inline: the size is the same on every
+   * tick, so that read is not retried.
    */
   async fetchDeferred(
     executionId: string,
@@ -716,7 +759,8 @@ export class RestClient implements DurableClient {
 
       const status = response?.status;
 
-      // 404 = operation or its S3 object is gone; terminal, no retry.
+      // 404 = the server has no such execution or operation; terminal, no
+      // retry. An object missing from storage is a 502.
       if (status === 404) {
         throw new ResultNotFoundError(
           `fetchDeferred returned 404 for operation ${operationId}`,
@@ -724,12 +768,35 @@ export class RestClient implements DurableClient {
         );
       }
 
-      if (
-        config === false ||
-        !isHttpRetriable(status) ||
-        attempt === maxAttempts
-      ) {
+      // The server read the stored bytes and they failed its checksum or
+      // would not decode. A later read returns the same bytes, so this 500
+      // is checked before the rule that retries a 5xx.
+      if (hasErrorCode(error, STORED_RESULT_CORRUPT_CODE)) {
+        throw new ResultCorruptError(
+          `fetchDeferred could not verify or decode the stored result of operation ${operationId}: ${JSON.stringify(error)}`,
+          { kind: "unreadable_on_server", executionId, operationId },
+        );
+      }
+
+      if (isLegacySizeLimitBody(error)) {
+        throw new Error(
+          `fetchDeferred cannot return the result of operation ${operationId}: ` +
+            `it is larger than the server returns to a client that does not ` +
+            `advertise presigned-result-v1. Remove the ` +
+            `disablePresignedCapability option so the result is read from ` +
+            `storage directly. Server response: ${JSON.stringify(error)}`,
+        );
+      }
+      if (!isHttpRetriable(status)) {
         throw new Error(`fetchDeferred failed: ${JSON.stringify(error)}`);
+      }
+      if (config === false || attempt === maxAttempts) {
+        throw new DeferredReadUnavailableError({
+          executionId,
+          operationId,
+          attempts: attempt,
+          lastError: JSON.stringify(error),
+        });
       }
 
       const delay = calculateHttpDelay(attempt, config);

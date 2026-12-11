@@ -87,6 +87,7 @@ export {
   StepExhaustedError,
   LeaseConflictError,
   RequestOutcomeUnknownError,
+  DeferredReadUnavailableError,
   OperationTypeMismatchError,
   ResultTooLargeError,
   ResultNotFoundError,
