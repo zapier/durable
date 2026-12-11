@@ -74,17 +74,17 @@ if (response.done) {
 ## CLI
 
 Durable runs are executed remotely on code-substrate-runner via the Zapier
-SDK CLI, gated behind the experimental stability tier: `run-durable`,
-`get-durable-run`, `list-durable-runs`, and `cancel-durable-run`. Opt in with
-`--stability experimental`, or `ZAPIER_STABILITY=experimental` in the
-environment. See the
-[CLI reference](https://docs.zapier.com/sdk/cli-reference#next-gen-zaps-experimental)
+SDK CLI, gated behind the beta stability tier: `run-durable`,
+`get-durable-run`, `list-durable-runs`, `cancel-durable-run`, and
+`release-durable-run`. Opt in with `--stability beta`, or
+`ZAPIER_STABILITY=beta` in the environment. See the
+[CLI reference](https://docs.zapier.com/sdk/cli-reference#next-gen-zaps)
 for the full command list and options, or run `--help` for any command
 (the opt-in is required even for `--help`, since these commands aren't
 registered on the stable CLI surface):
 
 ```bash
-npx zapier-sdk run-durable --help --stability experimental
+npx zapier-sdk run-durable --help --stability beta
 ```
 
 ## Running outside Zapier
