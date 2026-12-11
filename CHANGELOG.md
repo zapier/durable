@@ -1,5 +1,11 @@
 # @zapier/zapier-durable
 
+## 0.18.4
+
+### Patch Changes
+
+- 5249c02: Opt in to the durable run CLI commands (`run-durable`, `get-durable-run`, `list-durable-runs`, `cancel-durable-run` and `release-durable-run`) with `--stability beta` or `ZAPIER_STABILITY=beta`. The README previously said `--stability experimental`, which still works but turns on more than these commands need. The README's CLI reference link now points to `#next-gen-zaps`, because docs.zapier.com lists that category under one heading and the old `#next-gen-zaps-experimental` anchor no longer exists.
+
 ## 0.18.3
 
 ### Patch Changes
