@@ -1589,3 +1589,130 @@ describe("RestClient per-attempt request timeout", () => {
     expect(secondSignal?.aborted).toBe(false);
   });
 });
+
+describe("RestClient.claimDue", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  });
+
+  it("translates claimDue options to /api/v0/executions/lease and hides wire fields", async () => {
+    const payload = {
+      lease_token: "lease-batch-1",
+      lease_expires_at: "2026-12-07T12:05:00.000Z",
+      results: [
+        {
+          id: "exec-1",
+          name: "reply",
+          status: "waiting",
+          input: { text: "hi" },
+          metadata: { runId: "run-1" },
+          inbox: "slack-replies",
+          idempotency_key: "msg-1",
+          wake_at: "2026-12-07T12:00:00.000Z",
+          created_at: "2026-12-07T11:59:00.000Z",
+        },
+      ],
+    };
+    const { client, fetchMock } = stubbedClient([jsonResponse(200, payload)]);
+
+    const response = await client.claimDue({
+      namespace: "slack-replies",
+      limit: 5,
+      claimSeconds: 120,
+    });
+
+    expect(response).toEqual({
+      items: [
+        {
+          executionId: "exec-1",
+          claim: "lease-batch-1",
+          name: "reply",
+          metadata: { runId: "run-1" },
+        },
+      ],
+    });
+    const request = fetchMock.mock.calls[0]![0] as Request;
+    expect(request.method).toBe("POST");
+    expect(request.url).toMatch(/\/api\/v0\/executions\/lease$/);
+    expect(await sentBody(fetchMock)).toEqual({
+      inbox: "slack-replies",
+      lease_limit: 5,
+      lease_seconds: 120,
+    });
+  });
+
+  it("returns empty items when nothing is due", async () => {
+    const empty = {
+      lease_token: null,
+      lease_expires_at: null,
+      results: [],
+    };
+    const { client } = stubbedClient([jsonResponse(200, empty)]);
+
+    await expect(
+      client.claimDue({ namespace: "slack-replies" }),
+    ).resolves.toEqual({ items: [] });
+  });
+
+  it("reports RequestOutcomeUnknownError when retriable failures exhaust", async () => {
+    const { client, fetchMock } = stubbedClient([
+      jsonResponse(503, { message: "unavailable" }),
+      jsonResponse(503, { message: "unavailable" }),
+      jsonResponse(503, { message: "unavailable" }),
+    ]);
+
+    await expect(
+      client.claimDue({ namespace: "slack-replies" }),
+    ).rejects.toBeInstanceOf(RequestOutcomeUnknownError);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  it("propagates a non-retriable 400 without retrying", async () => {
+    const { client, fetchMock } = stubbedClient([
+      jsonResponse(400, { message: "invalid inbox" }),
+    ]);
+
+    const error = await client
+      .claimDue({ namespace: "" })
+      .catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(Error);
+    expect(error).not.toBeInstanceOf(RequestOutcomeUnknownError);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps a caller abort with a custom reason as a cancel", async () => {
+    const shutdown = new Error("shutting down");
+    const controller = new AbortController();
+    const fetchMock = vi.fn(
+      (_input: RequestInfo | URL, init?: RequestInit) =>
+        new Promise<Response>((_resolve, reject) => {
+          const signal =
+            init?.signal ??
+            (_input instanceof Request ? _input.signal : undefined);
+          signal?.addEventListener("abort", () => reject(signal.reason), {
+            once: true,
+          });
+        }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const client = new RestClient({
+      baseUrl: "http://localhost:3999",
+      httpRetry: {
+        maxAttempts: 3,
+        baseDelayMs: 1,
+        maxDelayMs: 1,
+        jitterFactor: 0,
+      },
+    });
+
+    const pending = client.claimDue({
+      namespace: "slack-replies",
+      signal: controller.signal,
+    });
+    controller.abort(shutdown);
+
+    await expect(pending).rejects.toBe(shutdown);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+});

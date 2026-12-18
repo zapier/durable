@@ -1,11 +1,28 @@
 /**
  * @zapier/zapier-durable/testing
  *
- * Test/dev helpers: in-memory client adapter.
+ * Test/dev helpers: in-memory client adapter and runner-agnostic contract
+ * suites for verifying custom `DurableClient` / `DueExecutionSource` adapters.
  *
- * MemoryClient has no Node-specific imports but is not part of the
- * production caller API. It belongs in a dedicated subpath so the
- * root stays focused on definition + caller concerns.
+ * Core semantic suites (`durableClientContractCases`,
+ * `dueExecutionSourceContractCases`) cover the required library contract.
+ * Opt-in compatibility suites (`zapierClientCompatibilityCases`,
+ * `zapierDueSourceCompatibilityCases`) check stricter hosted-runner rules.
+ *
+ * No Node-specific imports, so this subpath stays usable in isolates and tests
+ * while keeping the package root focused on definition + caller concerns.
  */
 
 export { MemoryClient } from "../clients/memory";
+export {
+  durableClientContractCases,
+  dueExecutionSourceContractCases,
+  zapierClientCompatibilityCases,
+  zapierDueSourceCompatibilityCases,
+} from "./contract";
+export type {
+  DurableContractClock,
+  DurableContractCase,
+  DurableClientContractOptions,
+  DueExecutionSourceContractOptions,
+} from "./contract";

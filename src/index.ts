@@ -55,6 +55,7 @@ export type { DurableConfig, AdapterType } from "./config";
 
 export type {
   DurableClient,
+  DueExecutionSource,
   Execution,
   Operation,
   ExecutionStatus,
@@ -63,6 +64,9 @@ export type {
   CheckpointOperationStatus,
   CreateExecutionRequest,
   CreateExecutionResponse,
+  ClaimDueOptions,
+  ClaimedExecution,
+  ClaimDueResult,
   CheckoutRequest,
   CheckoutResponse,
   CheckpointRequest,

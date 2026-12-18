@@ -187,11 +187,58 @@ const next = await myDurable(first.executionId!, { client });
 console.log(next.done ? next.result : "still waiting");
 ```
 
-**Scheduling.** The library does not include a scheduler. Your process keeps
-the IDs of suspended executions. It resumes each one when its wait ends (the
-journal records each wait's `resume_at`) or after it delivers a callback with
-`client.callback(token, payload)`. On Zapier and in push mode, Zapier's runner
+**Scheduling.** The library does not include a scheduler. For simple local runs,
+your process keeps the IDs of suspended executions and resumes each one when its
+wait ends or after `client.callback(token, payload)`. Backends that track wake
+times across executions implement the optional `DueExecutionSource` interface
+(`claimDue({ namespace, limit?, claimSeconds?, signal? })` returning
+`{ items, nextCheckAt? }`). Each item holds an `executionId`, an optional opaque
+`claim` token to pass into `checkout` / `runTick`, and optional `name` and
+`metadata` for routing across multiple workflows. `RestClient` implements it
+against Zapier's hosted runner. On Zapier and in push mode, Zapier's runner
 decides when to resume.
+
+### Adapter contract tests (`@zapier/zapier-durable/testing`)
+
+Custom `DurableClient` and `DueExecutionSource` adapters (for example, a local
+SQLite store) can run the shared runner-agnostic contract suites. Required
+semantic checks are separate from opt-in Zapier hosted-runner compatibility
+checks (idempotency payload conflicts, exclusive lease fencing, terminal
+checkout errors, and timed claim expiry):
+
+```typescript
+import {
+  durableClientContractCases,
+  dueExecutionSourceContractCases,
+  zapierClientCompatibilityCases,
+  zapierDueSourceCompatibilityCases,
+} from "@zapier/zapier-durable/testing";
+
+// Required semantic contract
+for (const testCase of durableClientContractCases({
+  createClient: ({ clock }) => createMyAdapter({ clock }),
+})) {
+  it(testCase.name, testCase.run);
+}
+
+for (const testCase of dueExecutionSourceContractCases({
+  createClient: ({ clock }) => createMyAdapter({ clock }),
+})) {
+  it(testCase.name, testCase.run);
+}
+
+// Opt-in Zapier hosted-runner compatibility checks
+for (const testCase of [
+  ...zapierClientCompatibilityCases({
+    createClient: ({ clock }) => createMyAdapter({ clock }),
+  }),
+  ...zapierDueSourceCompatibilityCases({
+    createClient: ({ clock }) => createMyAdapter({ clock }),
+  }),
+]) {
+  it(testCase.name, testCase.run);
+}
+```
 
 ## API
 

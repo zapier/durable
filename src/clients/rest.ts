@@ -7,9 +7,12 @@
 
 import createClientModule from "openapi-fetch";
 import type {
-  DurableClient,
+  DueExecutionSource,
+  ClaimDueOptions,
+  ClaimDueResult,
   CreateExecutionRequest,
   CreateExecutionResponse,
+  ExecutionStatus,
   CheckoutRequest,
   CheckoutResponse,
   CheckpointRequest,
@@ -50,12 +53,46 @@ const createClient =
   (createClientModule as unknown as { default?: typeof createClientModule })
     .default ?? createClientModule;
 
+interface LeaseExecutionsWireRequest {
+  inbox: string;
+  lease_limit?: number;
+  lease_seconds?: number;
+}
+
+interface LeasedExecutionWire {
+  id: string;
+  name: string;
+  status: ExecutionStatus;
+  input: unknown;
+  metadata?: Record<string, unknown> | null;
+  inbox: string;
+  idempotency_key?: string | null;
+  wake_at?: string | null;
+  created_at: string;
+}
+
+interface LeaseExecutionsWireResponse {
+  lease_token: string | null;
+  lease_expires_at: string | null;
+  results: LeasedExecutionWire[];
+}
+
 interface ApiPaths {
   "/api/v0/executions": {
     post: {
       requestBody: { content: { "application/json": CreateExecutionRequest } };
       responses: {
         201: { content: { "application/json": CreateExecutionResponse } };
+      };
+    };
+  };
+  "/api/v0/executions/lease": {
+    post: {
+      requestBody: {
+        content: { "application/json": LeaseExecutionsWireRequest };
+      };
+      responses: {
+        200: { content: { "application/json": LeaseExecutionsWireResponse } };
       };
     };
   };
@@ -185,8 +222,28 @@ export function calculateHttpDelay(
   return Math.floor(capped + jitter);
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+function abortError(signal: AbortSignal): unknown {
+  return signal.reason ?? new DOMException("Aborted", "AbortError");
+}
+
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (!signal) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+  if (signal.aborted) {
+    return Promise.reject(abortError(signal));
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(abortError(signal));
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 /** Per-attempt request timeout for every RestClient network call. */
@@ -268,9 +325,19 @@ function describeTransportFailure(error: Error): string {
 async function sendWithTimeout<T>(
   operation: string,
   send: (signal: AbortSignal) => Promise<HttpResult<T>>,
+  callerSignal?: AbortSignal,
 ): Promise<HttpResult<T> & { timedOut?: boolean }> {
+  if (callerSignal?.aborted) {
+    throw abortError(callerSignal);
+  }
+
   const controller = new AbortController();
   let timedOut = false;
+
+  const onCallerAbort = () => {
+    controller.abort(callerSignal?.reason);
+  };
+  callerSignal?.addEventListener("abort", onCallerAbort, { once: true });
 
   const timer = setTimeout(() => {
     timedOut = true;
@@ -280,6 +347,10 @@ async function sendWithTimeout<T>(
   try {
     return await send(controller.signal);
   } catch (error) {
+    // Check caller cancellation before transport-failure marking: a caller
+    // aborting with a custom reason (e.g. a shutdown Error) must stay a
+    // cancel rather than surfacing as RequestOutcomeUnknownError.
+    if (callerSignal?.aborted) throw error;
     if (isTransportFailure(error)) {
       return {
         error: {
@@ -302,6 +373,7 @@ async function sendWithTimeout<T>(
     };
   } finally {
     clearTimeout(timer);
+    callerSignal?.removeEventListener("abort", onCallerAbort);
   }
 }
 
@@ -406,7 +478,7 @@ export interface RestClientOptions {
   notificationUrl?: string;
 }
 
-export class RestClient implements DurableClient {
+export class RestClient implements DueExecutionSource {
   private client: ReturnType<typeof createClient<ApiPaths>>;
   private _callbackBaseUrl: string;
   private logging: boolean;
@@ -489,6 +561,7 @@ export class RestClient implements DurableClient {
     options?: {
       /** Handle a 409 identically regardless of retry history. */
       onAny409?: () => T;
+      signal?: AbortSignal;
     },
   ): Promise<T> {
     const config = this.httpRetryConfig;
@@ -498,6 +571,7 @@ export class RestClient implements DurableClient {
       const { data, error, response, timedOut } = await sendWithTimeout(
         operation,
         fn,
+        options?.signal,
       );
 
       if (data !== undefined) {
@@ -527,7 +601,7 @@ export class RestClient implements DurableClient {
       this.log(
         `${operation}: ${status ?? (timedOut ? "timeout" : "network error")}, retry ${attempt}/${maxAttempts} in ${delay}ms`,
       );
-      await sleep(delay);
+      await sleep(delay, options?.signal);
     }
 
     // Should never reach here, but TypeScript needs it
@@ -552,6 +626,51 @@ export class RestClient implements DurableClient {
 
     this.log(`created: ${data.id}`);
     return data;
+  }
+
+  /**
+   * Atomically claim due executions in `options.namespace` via Zapier's
+   * hosted runner (`POST /api/v0/executions/lease`).
+   *
+   * Wire details (batch `lease_token`, `inbox`, `lease_limit`, `lease_seconds`)
+   * stay internal to `RestClient`; each returned item carries the shared batch
+   * token as its opaque `claim`.
+   *
+   * A retried lease is not idempotent: if the first attempt claimed rows whose
+   * response was lost, those rows remain held until their lease expires while
+   * the retry claims a different batch. Exhausted retriable failures therefore
+   * throw `RequestOutcomeUnknownError`.
+   */
+  async claimDue(options: ClaimDueOptions): Promise<ClaimDueResult> {
+    const body: LeaseExecutionsWireRequest = {
+      inbox: options.namespace,
+      ...(options.limit !== undefined ? { lease_limit: options.limit } : {}),
+      ...(options.claimSeconds !== undefined
+        ? { lease_seconds: options.claimSeconds }
+        : {}),
+    };
+    this.log(`claimDue: ${options.namespace}`);
+
+    const data = await this.withHttpRetry(
+      "claimDue",
+      (attemptSignal) =>
+        this.client.POST("/api/v0/executions/lease", {
+          body,
+          signal: attemptSignal,
+        }),
+      { signal: options.signal },
+    );
+
+    const claim = data.lease_token ?? undefined;
+    const items = (data.results ?? []).map((row) => ({
+      executionId: row.id,
+      ...(claim !== undefined ? { claim } : {}),
+      name: row.name,
+      ...(row.metadata !== undefined ? { metadata: row.metadata } : {}),
+    }));
+
+    this.log(`claimed: ${items.length} execution(s)`);
+    return { items };
   }
 
   async checkout(

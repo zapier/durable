@@ -175,6 +175,44 @@ export interface CreateExecutionResponse {
   created_at: string;
 }
 
+export interface ClaimDueOptions {
+  /** Caller-chosen namespace scoping which executions to check (matches `inbox` on `create`). */
+  namespace: string;
+  /** Maximum number of due executions to claim in one call. */
+  limit?: number;
+  /** How long a claimed item stays reserved before another caller can claim it, in seconds. */
+  claimSeconds?: number;
+  /** Optional signal to cancel the request or retry backoff. */
+  signal?: AbortSignal;
+}
+
+/** One due execution returned by `claimDue`. */
+export interface ClaimedExecution {
+  /** Execution identifier to pass to `checkout` or `runTick`. */
+  executionId: string;
+  /**
+   * Opaque claim handle returned by the backend. Pass it to `checkout` (as
+   * `lease_token`) or `runTick` (as `leaseToken`) when adopting the claim.
+   */
+  claim?: string;
+  /** Durable workflow name, so multi-workflow runners can load the right handler before checkout. */
+  name?: string;
+  /** Execution metadata supplied on `create`, if needed for routing before checkout. */
+  metadata?: Record<string, unknown> | null;
+}
+
+export interface ClaimDueResult {
+  /** Due executions, oldest due first. */
+  items: ClaimedExecution[];
+  /**
+   * Optional ISO-8601 timestamp hint: if polling, check back no later than
+   * this time. Backends that do not compute a next wake time omit it. Push
+   * signals (such as SSE) can wake a runner earlier without changing this
+   * contract.
+   */
+  nextCheckAt?: string;
+}
+
 export interface CheckoutRequest {
   resume_url?: string;
   resume_url_delivery_state?: "awaiting_delivery";
@@ -307,4 +345,17 @@ export interface DurableClient {
     operationId: string,
     leaseToken: string,
   ) => Promise<DeferredFieldsResponse>;
+}
+
+/**
+ * Optional capability for adapters that can discover and claim due executions
+ * in a caller-chosen namespace (for example, `RestClient` against Zapier's
+ * hosted runner or a local SQLite adapter).
+ *
+ * Kept separate from `DurableClient` so simple single-run test doubles
+ * (`MemoryClient`, `FilesystemClient`) do not have to track wake times.
+ */
+export interface DueExecutionSource extends DurableClient {
+  /** Claim due executions in `options.namespace`, oldest due first. */
+  claimDue(options: ClaimDueOptions): Promise<ClaimDueResult>;
 }
