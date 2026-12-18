@@ -1,5 +1,14 @@
 # @zapier/zapier-durable
 
+## 0.20.0
+
+### Minor Changes
+
+- 277319b: Added `DueExecutionSource`, an optional interface for runners that pull due work, and contract test suites for custom adapters:
+  - `claimDue({ namespace, limit?, claimSeconds?, signal? })` returns `{ items, nextCheckAt? }`. Each item has an `executionId`, an optional opaque `claim` to pass to `checkout` / `runTick`, and optional `name` and `metadata` for routing. New types: `ClaimDueOptions`, `ClaimedExecution`, `ClaimDueResult`.
+  - `RestClient` now implements `DueExecutionSource`.
+  - `@zapier/zapier-durable/testing` now exports the required contract suites `durableClientContractCases` and `dueExecutionSourceContractCases`, plus the opt-in Zapier hosted-runner compatibility suites `zapierClientCompatibilityCases` and `zapierDueSourceCompatibilityCases`.
+
 ## 0.19.0
 
 ### Minor Changes
