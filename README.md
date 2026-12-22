@@ -2,9 +2,6 @@
 
 Durable execution for the Zapier SDK. Pluggable adapter model for different runtimes.
 
-> **Pre-1.0**: This package is published on the `latest` dist-tag while the API
-> stabilises. Expect breaking changes between minor versions until 1.0.
-
 ## Features
 
 - **Clean ergonomics**: Two consistent call styles everywhere (`({ name, run, ...options })` or `(name, run)`)

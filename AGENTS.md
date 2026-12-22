@@ -32,5 +32,5 @@ If this folder sits inside a larger pnpm workspace, run `pnpm install` from the 
 - Keep `pnpm-lock.yaml` in step with `package.json`. After a dependency change, run `pnpm install --lockfile-only` and commit the lockfile. The `durable-standalone` job fails otherwise.
 - Don't add `.github/workflows/` files. The public GitHub repo is a read-only mirror and cannot publish them.
 - Every commit that changes this folder goes public on GitHub with its author name, work email, and subject line. Commit bodies stay internal. Don't name a customer or describe an unfixed security issue in a subject line. Commit with your `zapier.com` email: the mirror sync stops on any other author email.
-- Keep the version at `0.x`. `prepublishOnly` runs the monorepo's `scripts/check-version.js`, which stops a publish otherwise.
+- This package is GA (1.x), so breaking changes to the public API need a `major` changeset.
 - When public behavior changes, update `README.md` in the same change.
