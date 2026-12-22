@@ -1,5 +1,11 @@
 # @zapier/zapier-durable
 
+## 1.0.0
+
+### Major Changes
+
+- e3352ac: `@zapier/zapier-durable` is now generally available at 1.0.0. From this version on, breaking changes to its public API ship in a new major version. This release contains no API changes from 0.20.0.
+
 ## 0.20.0
 
 ### Minor Changes
