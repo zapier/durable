@@ -1,5 +1,11 @@
 # @zapier/zapier-durable
 
+## 1.0.1
+
+### Patch Changes
+
+- 228b10b: `new Date(value)` no longer throws `DeterminismViolation` when called outside a step, because it does not read the current time. Reading the current time outside a step with `new Date()`, `Date()` or `Date.now()` still throws.
+
 ## 1.0.0
 
 ### Major Changes
