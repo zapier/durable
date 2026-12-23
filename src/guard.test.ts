@@ -2,6 +2,8 @@
  * Tests for DeterminismGuard.
  */
 
+import { createRequire } from "node:module";
+import { createContext, runInContext } from "node:vm";
 import { describe, it, expect } from "vitest";
 import type { GlobalGuardConfig, ModuleShimConfig } from "./guard";
 import {
@@ -146,7 +148,7 @@ describe("DeterminismGuard", () => {
     });
 
     it("should be idempotent (multiple calls are safe)", () => {
-      const guard = new DeterminismGuard();
+      const guard = DeterminismGuard.instance;
       guard.setLogging(false);
       guard.initGlobal();
 
@@ -173,6 +175,25 @@ describe("DeterminismGuard", () => {
       }
 
       expect(threwInGuarded).toBe(true);
+    });
+
+    it("should allow new Date() in GUARDED mode only when given arguments", () => {
+      const guard = DeterminismGuard.instance;
+      guard.initGlobal();
+      guard.installGlobalGuards([{ path: "Date" }]);
+
+      guard.runGuarded(() => {
+        expect(new Date("2026-01-02T03:04:05.000Z").toISOString()).toBe(
+          "2026-01-02T03:04:05.000Z",
+        );
+        expect(new Date(0).getTime()).toBe(0);
+        expect(new Date(2026, 0, 2).getDate()).toBe(2);
+        expect(new Date(undefined as unknown as string).getTime()).toBeNaN();
+
+        expect(() => new Date()).toThrow(DeterminismViolation);
+        expect(() => new Date(Date.now())).toThrow(DeterminismViolation);
+        expect(() => Date()).toThrow(DeterminismViolation);
+      });
     });
   });
 
@@ -240,6 +261,28 @@ describe("generatePreloadSource()", () => {
     expect(source).toContain('require("crypto")');
     expect(source).toContain("AsyncLocalStorage");
     expect(source).toContain("runGuarded");
+  });
+
+  it("should allow new Date() in GUARDED mode only when given arguments", () => {
+    const source = generatePreloadSource({
+      globals: [{ path: "Date" }],
+      modules: [],
+    });
+    const context = createContext({
+      require: createRequire(import.meta.url),
+      module: { exports: {} },
+    });
+    runInContext(`var global = globalThis;\n${source}`, context);
+    const evaluateGuarded = (code: string) =>
+      runInContext(`module.exports.runGuarded(() => ${code})`, context);
+
+    expect(evaluateGuarded("new Date(0).toISOString()")).toBe(
+      "1970-01-01T00:00:00.000Z",
+    );
+    expect(() => evaluateGuarded("new Date()")).toThrow("GUARDED mode");
+    expect(() => evaluateGuarded("new Date(Date.now())")).toThrow(
+      "GUARDED mode",
+    );
   });
 });
 

@@ -60,7 +60,7 @@ export const NODE_GLOBALS: GlobalGuardConfig[] = [
   // Random
   { path: "Math.random", kind: "method" },
 
-  // Time - Date proxy handles Date(), new Date(), AND Date.now()
+  // Time - Date proxy handles Date(), new Date() with no arguments, AND Date.now()
   { path: "Date", kind: "constructor" },
   // NOTE: Date.now is NOT listed separately - it's handled by the Date proxy
 
@@ -429,7 +429,7 @@ export class DeterminismGuard {
         );
       },
       construct(_target, argArray, newTarget) {
-        self.assert("new Date()");
+        if (argArray.length === 0) self.assert("new Date()");
         return Reflect.construct(OriginalDate, argArray, newTarget);
       },
       get(target, prop, receiver) {
@@ -674,7 +674,7 @@ global.Date = new Proxy(OriginalDate, {
     return target(...args);
   },
   construct(target, args, newTarget) {
-    assert("new Date()");
+    if (args.length === 0) assert("new Date()");
     return Reflect.construct(target, args, newTarget);
   },
   get(target, prop, receiver) {
